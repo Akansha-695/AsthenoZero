@@ -1,8 +1,19 @@
-"""Personalized clinical recommendation engine based on user screen habits and symptom profile."""
+"""Personalized recommendation engine backed strictly by verified clinical sources."""
 
 from __future__ import annotations
 
 from typing import Any
+
+from eyeguard.evidence import VERIFIED_SOURCES
+
+
+def _cite(source_ids: list[str]) -> str:
+    labels = [
+        VERIFIED_SOURCES[sid]["short_label"]
+        for sid in source_ids
+        if sid in VERIFIED_SOURCES
+    ]
+    return " | ".join(labels)
 
 
 def analyze_risk_factors(
@@ -13,8 +24,10 @@ def analyze_risk_factors(
     device: str,
     vision_correction: str,
     estimated_score: float,
+    nightlight_mode: str = "No",
 ) -> dict[str, Any]:
-    """Analyze contributory risk factors and generate tailored clinical recommendations."""
+    """Analyze contributory habit indicators and generate source-backed recommendations."""
+    del age_group  # retained in signature for backward compatibility
     risk_drivers: list[dict[str, str]] = []
     protective_factors: list[dict[str, str]] = []
     clinical_recommendations: list[dict[str, Any]] = []
@@ -24,147 +37,192 @@ def analyze_risk_factors(
         risk_drivers.append({
             "factor": "High Daily Screen Exposure",
             "impact": "High",
-            "detail": f"Reporting {screen_time} increases cumulative corneal tear evaporation and prolonged ciliary muscle contraction.",
+            "detail": (
+                f"Reporting {screen_time} of daily display use is associated with increased near-focus "
+                "effort and reduced spontaneous blinking."
+            ),
         })
+        src_ids = ["aao_computers", "sheppard_2018"]
         clinical_recommendations.append({
             "category": "Workstation Ergonomics",
             "priority": "High",
-            "title": "Optimize Monitor Geometry & Ambient Lighting",
+            "title": "Optimize Display Distance, Height & Glare Control",
             "action": (
-                "Position your screen 20 to 28 inches (arm's length) away with the top of the screen at or "
-                "15-20 degrees below eye level. Ensure ambient lighting is balanced to prevent high contrast glare."
+                "Sit roughly arm's length from your screen with the monitor positioned so your gaze angles "
+                "slightly downward. Match screen brightness to room lighting and reduce window or overhead glare."
             ),
-            "evidence": "American Academy of Ophthalmology (AAO) Computer Vision Guidelines",
+            "evidence": _cite(src_ids),
+            "source_ids": src_ids,
         })
     elif screen_time in ["Less than 2 hours", "2-4 hours"]:
         protective_factors.append({
-            "factor": "Moderate Screen Hours",
-            "detail": f"{screen_time} remains within sustainable daily visual exposure limits.",
+            "factor": "Moderate Daily Screen Hours",
+            "detail": f"{screen_time} keeps cumulative daily near-work visual load lower.",
         })
 
     # 2. Break Frequency Analysis
     if breaks in ["0", "1-2"]:
         risk_drivers.append({
-            "factor": "Insufficient Micro-Breaks",
+            "factor": "Infrequent Visual Breaks",
             "impact": "High",
-            "detail": f"Taking only {breaks} breaks per continuous hour starves the ciliary accommodative system of rest.",
-        })
-        clinical_recommendations.append({
-            "category": "20-20-20 Micro-Break Protocol",
-            "priority": "High",
-            "title": "Strict 20-20-20 Interval Adherence",
-            "action": (
-                "Every 20 minutes of continuous screen viewing, gaze at an object at least 20 feet (6 meters) away "
-                "for at least 20 seconds. This allows the intraocular ciliary muscles to fully relax."
+            "detail": (
+                f"Taking {breaks} short breaks per hour limits opportunities for your eyes to relax "
+                "from continuous near-point focus."
             ),
-            "evidence": "American Optometric Association (AOA) 20-20-20 Standard",
+        })
+        src_ids = ["aao_computers", "talens_2022"]
+        clinical_recommendations.append({
+            "category": "20-20-20 Micro-Break Habit",
+            "priority": "High",
+            "title": "Schedule Regular 20-20-20 Visual Pauses",
+            "action": (
+                "Follow the 20-20-20 rule recommended by ophthalmic guidelines: every 20 minutes, look at "
+                "an object about 20 feet away for at least 20 seconds."
+            ),
+            "evidence": _cite(src_ids),
+            "source_ids": src_ids,
         })
     elif breaks in ["4-5", "5 or more"]:
         protective_factors.append({
             "factor": "Frequent Micro-Breaks",
-            "detail": f"Taking {breaks} breaks per hour provides superior intermittent accommodation recovery.",
+            "detail": f"Taking {breaks} breaks per hour gives regular relief from continuous near focus.",
         })
 
-    # 3. Sleep Deficit Analysis
+    # 3. Sleep Duration & Nightlight Note
     if sleep in ["Less than 5 hours", "5-6 hours"]:
         risk_drivers.append({
-            "factor": "Sleep Deprivation / Insufficient Ocular Rest",
+            "factor": "Shorter Sleep Duration",
             "impact": "Moderate",
-            "detail": f"{sleep} restricts the normal nightly corneal epithelial repair and baseline tear film regeneration.",
+            "detail": f"Sleeping {sleep} per night was associated with higher fatigue scores in the exploratory cohort.",
         })
+        src_ids = ["schollhorn_2023", "aao_computers"]
         clinical_recommendations.append({
-            "category": "Sleep & Circadian Photobiology",
+            "category": "Evening Screen & Sleep Hygiene",
             "priority": "Moderate",
-            "title": "Digital Curfew & Night Blue-Light Attenuation",
+            "title": "Limit Bright Evening Screens Before Bedtime",
             "action": (
-                "Discontinue active screen use 45-60 minutes before bedtime. Enable software night-shift / warm temperature modes "
-                "after sunset to avoid melatonin suppression and ocular fatigue."
+                "Consider stepping away from bright displays before sleep. Controlled lab research links lower "
+                "evening melanopic screen light to easier sleep onset, though night-mode settings have not been "
+                "proven to reduce eye strain."
             ),
-            "evidence": "Circadian Rhythm and Ocular Surface Homeostasis (Review of Optometry)",
+            "evidence": _cite(src_ids),
+            "source_ids": src_ids,
         })
     elif sleep in ["7-8 hours", "More than 8 hours"]:
         protective_factors.append({
-            "factor": "Adequate Restorative Sleep",
-            "detail": f"{sleep} supports tear film maintenance and retinal metabolic clearance.",
+            "factor": "Adequate Nightly Sleep",
+            "detail": f"Getting {sleep} supports overall rest and daytime visual comfort.",
+        })
+
+    if nightlight_mode == "Yes":
+        protective_factors.append({
+            "factor": "Evening Nightlight Logged (Not an Eye-Strain Cure)",
+            "detail": (
+                "Nightlight preference recorded. One lab study (Schollhorn et al., 2023) linked lower melanopic "
+                "evening light to easier sleep onset, but phone night-mode settings are not proven to reduce eye strain."
+            ),
         })
 
     # 4. Device Type Analysis
     if device in ["Phone", "Tab"]:
         risk_drivers.append({
-            "factor": "Small Aperture / Close Proximity Device",
+            "factor": "Handheld Small-Screen Viewing",
             "impact": "Moderate",
-            "detail": f"Primary usage of {device} promotes closer viewing distances (< 14 inches) and higher convergence strain.",
+            "detail": f"Frequent use of {device} often encourages closer viewing distances and smaller text reading.",
         })
+        src_ids = ["sheppard_2018", "aao_computers"]
         clinical_recommendations.append({
-            "category": "Device Distance Management",
+            "category": "Handheld Viewing Comfort",
             "priority": "Moderate",
-            "title": "Enforce Minimum 16-Inch Handheld Distance",
+            "title": "Increase Text Size & Avoid Crowding the Screen",
             "action": (
-                "Increase system font size so you can comfortably hold mobile devices at least 16 inches away. "
-                "Avoid using mobile screens while walking or in vibrating environments."
+                "Enlarge on-screen text and zoom comfortably so you do not hold handheld devices close to your face, "
+                "and adjust brightness to match room lighting."
             ),
-            "evidence": "Ergonomics of Handheld Electronic Displays",
+            "evidence": _cite(src_ids),
+            "source_ids": src_ids,
         })
 
-    # 5. Vision Correction Analysis
+    # 5. Vision Correction & Blue-Light Glasses Analysis
     if vision_correction == "Yes":
+        src_ids = ["aao_computers", "sheppard_2018"]
         clinical_recommendations.append({
-            "category": "Optical & Refractive Verification",
+            "category": "Refractive & Lens Check",
             "priority": "Moderate",
-            "title": "Verify Dedicated Computer Prescription",
+            "title": "Ensure Prescription Matches Screen Distance",
             "action": (
-                "Standard reading glasses or general-distance prescriptions often mismatch intermediate computer screen distances (24-30 in). "
-                "Consult your optometrist regarding anti-reflective coated occupational lenses."
+                "If your eyes still ache or blur at desk distance, ask an optometrist or ophthalmologist whether "
+                "your current glasses or contact lens prescription fits typical intermediate monitor distances."
             ),
-            "evidence": "Computer Vision Syndrome in Corrected Ametropia",
+            "evidence": _cite(src_ids),
+            "source_ids": src_ids,
+        })
+    elif vision_correction == "Blue-light / computer glasses (no power)":
+        src_ids = ["cochrane_2023", "aao_computers"]
+        clinical_recommendations.append({
+            "category": "Blue-Light Filtering Lenses",
+            "priority": "Routine",
+            "title": "Understand Evidence on Non-Prescription Blue-Light Glasses",
+            "action": (
+                "A 2023 Cochrane systematic review found that blue-light filtering spectacle lenses may make little "
+                "or no difference to short-term eye strain compared with standard lenses. Prioritize ergonomic breaks, "
+                "blinking, and an optometry exam if symptoms persist."
+            ),
+            "evidence": _cite(src_ids),
+            "source_ids": src_ids,
         })
     else:
         if estimated_score > 7.0:
             risk_drivers.append({
-                "factor": "Uncorrected Visual Strain",
+                "factor": "Higher Symptom Score Without Prescription Lenses",
                 "impact": "Moderate",
-                "detail": "Elevated symptom frequency without corrective lenses may indicate latent uncorrected hyperopia or astigmatism.",
+                "detail": "Frequent visual fatigue without corrective lenses may warrant checking for mild uncorrected refractive error.",
             })
+            src_ids = ["sheppard_2018", "aao_computers"]
             clinical_recommendations.append({
-                "category": "Clinical Screening",
+                "category": "Professional Screening",
                 "priority": "High",
-                "title": "Comprehensive Optometric Examination",
+                "title": "Schedule a Routine Comprehensive Eye Exam",
                 "action": (
-                    "Schedule a formal eye examination. Even minor uncorrected refractive errors (such as 0.50D astigmatism) "
-                    "cause substantial compensatory fatigue during sustained display use."
+                    "Even mild uncorrected refractive error (such as low astigmatism) can add effort during prolonged "
+                    "reading. An optometrist or ophthalmologist can check whether prescription lenses are helpful."
                 ),
-                "evidence": "Clinical Optometry Asthenopia Studies",
+                "evidence": _cite(src_ids),
+                "source_ids": src_ids,
             })
 
-    # Universal Ocular Surface recommendation
+    # Universal Ocular Surface Recommendation
+    surface_sources = ["sheppard_2018", "tfos_dews2_2017", "nhs_dry_eyes"]
     clinical_recommendations.append({
-        "category": "Ocular Surface & Tear Film",
+        "category": "Ocular Surface & Blinking",
         "priority": "High" if estimated_score > 6.0 else "Routine",
-        "title": "Conscious Complete Blinking Technique",
+        "title": "Maintain Full, Natural Blinking & Safe Tear Care",
         "action": (
-            "During screen interaction, blink rates naturally plunge from 18/min down to 5-7/min, and up to 60% of blinks are incomplete. "
-            "Periodically perform 5 deliberate, slow, full-closure blinks every 15-20 minutes to redistribute the lipid tear layer."
+            "Concentrated screen viewing reduces natural blinking and complete eyelid closure, leaving the tear film "
+            "more prone to evaporation. Remember to blink fully during screen tasks, avoid air blowing in your face, "
+            "and use sterile pharmacy artificial tears if advised by a clinician."
         ),
-        "evidence": "Dry Eye Assessment and Management (TFOS DEWS II Report)",
+        "evidence": _cite(surface_sources),
+        "source_ids": surface_sources,
     })
 
-    # Risk categorization
+    # Exploratory score categorization
     if estimated_score <= 4.0:
         severity = "Low Risk"
         badge_class = "status-low"
-        summary_text = "Your self-reported habits reflect low risk for digital eye strain. Continue your current protective routines."
+        summary_text = "Exploratory habit score falls in the lower strain band. Continue steady breaks and comfortable lighting."
     elif estimated_score <= 8.0:
         severity = "Mild Discomfort"
         badge_class = "status-mild"
-        summary_text = "Early signs of digital fatigue detected. Proactive micro-breaks and lighting adjustments will prevent progression."
+        summary_text = "Exploratory habit score falls in the mild discomfort band. Regular breaks, glare control, and blinking can help."
     elif estimated_score <= 11.0:
         severity = "Moderate Strain"
         badge_class = "status-moderate"
-        summary_text = "Notable asthenopia risk. Implementing strict 20-20-20 intervals and ergonomic adjustments is strongly advised."
+        summary_text = "Exploratory habit score falls in the moderate strain band. Consider ergonomic changes and an eye-care checkup."
     else:
         severity = "High Digital Strain"
         badge_class = "status-high"
-        summary_text = "Elevated digital eye strain profile. We recommend a comprehensive professional eye exam and active workstation revision."
+        summary_text = "Exploratory habit score falls in the higher strain band. Consider a professional eye exam and workstation adjustments."
 
     return {
         "severity": severity,

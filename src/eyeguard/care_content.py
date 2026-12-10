@@ -1,53 +1,98 @@
-"""General screen-care guidance and references shared by the app and PDF guide."""
+"""General screen-care guidance and verified references shared across AsthenoZero."""
 
-CARE_SECTIONS = [
-    (
-        "During screen sessions",
-        [
-            "Take regular short breaks and briefly look at something farther away to rest from close-up focusing.",
-            "Blink naturally and fully from time to time; do not force repeated blinking if it feels uncomfortable.",
-            "Keep the display slightly below eye level when practical, and adjust text size, brightness, and contrast for comfortable reading.",
-            "Reduce reflections and strong glare by adjusting the screen angle or nearby lighting.",
+from __future__ import annotations
+
+from eyeguard.evidence import VERIFIED_SOURCE_LIST
+
+# Structured care sections where every tip carries an evidence grade and verified source IDs.
+CARE_TIP_SECTIONS = [
+    {
+        "title": "During screen sessions",
+        "tips": [
+            {
+                "text": "Position the screen roughly arm's length away and keep the top of the display at or slightly below eye level so you look slightly downward.",
+                "grade": "Supported",
+                "source_ids": ["aao_computers", "sheppard_2018"],
+            },
+            {
+                "text": "Take regular short breaks — such as the 20-20-20 approach (looking about 20 feet away for 20 seconds every 20 minutes) — to rest close-up focusing.",
+                "grade": "Supported",
+                "source_ids": ["aao_computers", "nhs_dry_eyes", "talens_2022"],
+            },
+            {
+                "text": "Remember to blink naturally and completely during concentrated reading; deliberate gentle full blinks can help refresh the tear surface.",
+                "grade": "Supported",
+                "source_ids": ["aao_computers", "sheppard_2018", "tfos_dews2_2017"],
+            },
+            {
+                "text": "Blue-light filtering spectacle lenses are not supported as a cure for eye strain; a 2023 Cochrane review found they may make little or no difference to short-term eye strain.",
+                "grade": "Mixed",
+                "source_ids": ["cochrane_2023"],
+            },
         ],
-    ),
-    (
-        "Make your surroundings comfortable",
-        [
-            "Avoid sitting directly in front of a bright window or a strong light reflected in the screen.",
-            "If the room air feels dry, consider whether heating, air conditioning, or a fan is blowing toward your face.",
-            "If you wear contact lenses and your eyes feel uncomfortable, follow your lens-care instructions and ask an eye-care professional for advice.",
+    },
+    {
+        "title": "Make your surroundings comfortable",
+        "tips": [
+            {
+                "text": "Reduce screen glare and harsh reflections by adjusting monitor tilt, closing blinds, or using a matte screen filter, and match screen brightness roughly to room lighting.",
+                "grade": "Supported",
+                "source_ids": ["aao_computers"],
+            },
+            {
+                "text": "Avoid sitting where heating, air conditioning, or fans blow dry air directly toward your eyes; consider a room humidifier if indoor air is very dry.",
+                "grade": "Supported",
+                "source_ids": ["nhs_dry_eyes"],
+            },
+            {
+                "text": "If you wear contact lenses and notice dryness or discomfort, follow sterile lens hygiene strictly, avoid sleeping in lenses unless prescribed, and ask an eye-care professional.",
+                "grade": "Supported",
+                "source_ids": ["nhs_dry_eyes", "fda_eyedrops"],
+            },
+            {
+                "text": "Lower melanopic display light in the evening was linked to easier sleep onset in one lab study, though consumer night-mode settings are not proven to reduce eye strain.",
+                "grade": "Limited",
+                "source_ids": ["schollhorn_2023"],
+            },
         ],
-    ),
-    (
-        "Use the app as a reflection tool",
-        [
-            "Compare your own diary entries over time rather than treating one day or one camera test as a diagnosis.",
-            "The blink test is affected by lighting, camera position, glasses, and tracking quality. It does not measure eye disease or prove that a symptom was caused by screen use.",
-            "Choose a break interval that suits your routine. EyeGuard's timer is configurable and does not send system notifications.",
+    },
+    {
+        "title": "Use AsthenoZero responsibly",
+        "tips": [
+            {
+                "text": "Compare your own habit diary entries over time rather than treating one day, one survey estimate, or one camera test as a medical diagnosis.",
+                "grade": "General health",
+                "source_ids": [],
+            },
+            {
+                "text": "The webcam blink test depends on lighting, camera placement, and glasses, and serves only as an observational reflection check.",
+                "grade": "General health",
+                "source_ids": ["sheppard_2018"],
+            },
+            {
+                "text": "Never place unsterile homemade liquids, rose water, oils, or herbal washes into the eyes; use only sterile commercial eye drops if needed.",
+                "grade": "Avoid",
+                "source_ids": ["fda_eyedrops", "nhs_dry_eyes"],
+            },
         ],
-    ),
+    },
+]
+
+# Backward-compatible tuple structure for any callers expecting (section_title, list[str])
+CARE_SECTIONS: list[tuple[str, list[str]]] = [
+    (section["title"], [tip["text"] for tip in section["tips"]])
+    for section in CARE_TIP_SECTIONS
 ]
 
 URGENT_GUIDANCE = [
-    "Arrange an eye-care appointment if discomfort or dry-eye symptoms persist, keep returning, or interfere with daily activities.",
-    "Seek urgent medical or eye-care help for sudden vision loss or change, severe eye pain, a significant eye injury, or a painful red eye (especially while wearing contact lenses).",
+    "Sudden vision loss, blurry blind spot, or sudden distortion in one or both eyes",
+    "Eye pain (severe, deep, or worsening ocular ache)",
+    "New flashes of light or sudden shower of floaters",
+    "New double vision (diplopia)",
+    "Recent eye injury, chemical splash, or suspected foreign body",
+    "Red painful eye (especially if you wear contact lenses)",
 ]
 
-CARE_SOURCES = [
-    (
-        "American Academy of Ophthalmology: Computers, Digital Devices, and Eye Strain",
-        "https://www.aao.org/eye-health/glasses-contacts/computer-usage",
-    ),
-    (
-        "NHS: Dry eyes - self-care and when to get help",
-        "https://www.nhs.uk/symptoms/dry-eyes/",
-    ),
-    (
-        "MediaPipe Face Landmarker documentation",
-        "https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker",
-    ),
-    (
-        "Real-Time Eye Blink Detection using Facial Landmarks (Soukupova and Cech, 2016)",
-        "https://cmp.felk.cvut.cz/ftp/articles/cech/Soukupova-CVWW-2016.pdf",
-    ),
+CARE_SOURCES: list[tuple[str, str]] = [
+    (src["citation"], src["url"]) for src in VERIFIED_SOURCE_LIST
 ]

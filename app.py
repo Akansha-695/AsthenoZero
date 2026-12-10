@@ -1,17 +1,20 @@
-"""AsthenoZero: Premium Clinical Screen-Care & Digital Asthenopia Suite.
+"""AsthenoZero: Digital Eye Strain Screening, Blink Diagnostics & Evidence-Based Ergonomics.
 
-Provides exploratory survey risk estimation, live webcam blink-rate diagnostics,
-a private longitudinal habit diary, a 20-20-20 smart break timer with audio chimes,
-and dynamic clinical screen-care guidance.
+Provides exploratory survey risk estimation with self-training pipeline,
+opt-in in-memory webcam blink monitoring, habit diary analytics, 20-20-20 timer,
+eye relaxation routines, Ayurvedic & traditional remedies with verified evidence grades,
+India Practo doctor finder, full references, and DPDP 2023 privacy controls.
 """
 
 from __future__ import annotations
 
+import hmac
 import io
+import re
 import sys
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import joblib
@@ -29,12 +32,19 @@ from eyeguard.analytics import (  # noqa: E402
     get_cohort_comparison,
 )
 from eyeguard.blink_monitor import BlinkMonitor  # noqa: E402
-from eyeguard.care_content import CARE_SECTIONS, CARE_SOURCES, URGENT_GUIDANCE  # noqa: E402
+from eyeguard.care_content import CARE_TIP_SECTIONS, URGENT_GUIDANCE  # noqa: E402
 from eyeguard.clinical_pathology import (  # noqa: E402
-    get_vulnerable_conditions,
-    get_ophthalmic_dietary_protocol,
     calculate_divergence_index,
-    simulate_5year_ocular_projection,
+    get_ophthalmic_dietary_protocol,
+    get_vulnerable_conditions,
+)
+from eyeguard.evidence import (  # noqa: E402
+    AYURVEDIC_REMEDIES,
+    EVIDENCE_GRADES,
+    MEDICAL_DISCLAIMER,
+    VERIFIED_SOURCE_LIST,
+    format_source_links_html,
+    get_grade_meta,
 )
 from eyeguard.eye_exercises import (  # noqa: E402
     EYE_EXERCISES,
@@ -51,7 +61,21 @@ from eyeguard.gamification import (  # noqa: E402
 )
 from eyeguard.recommendations import analyze_risk_factors  # noqa: E402
 from eyeguard.report_generator import generate_clinical_html_report  # noqa: E402
+from eyeguard.retrain import (  # noqa: E402
+    BLUE_LIGHT_OPTION,
+    get_model_status_summary,
+    list_model_versions,
+    load_retrain_log,
+    maybe_retrain_model,
+    rollback_model_version,
+)
 from eyeguard.sound_alerts import trigger_audio_chime  # noqa: E402
+from eyeguard.storage import (  # noqa: E402
+    append_submission,
+    delete_submission_rows,
+    detect_storage_backend,
+    load_submissions,
+)
 from eyeguard.theme import get_clinical_theme_css, render_risk_gauge_svg  # noqa: E402
 
 
@@ -75,7 +99,9 @@ SLEEP = [
 ]
 BREAKS = ["0", "1-2", "2-3", "4-5", "5 or more"]
 DEVICES = ["Phone", "Laptop / PC", "Tab", "All roughly equal"]
-VISION_CORRECTION = ["No", "Yes"]
+VISION_CORRECTION = ["No", "Yes", BLUE_LIGHT_OPTION]
+NIGHTLIGHT_OPTIONS = ["Yes", "No"]
+
 SYMPTOMS = [
     ("Eye strain or tiredness", "symptom_eye_strain"),
     ("Headache", "symptom_headache"),
@@ -86,6 +112,76 @@ SYMPTOMS = [
 FREQUENCY_VALUES = ["Never", "Sometimes", "Often", "Always"]
 FREQUENCY_SCORES = {answer: score for score, answer in enumerate(FREQUENCY_VALUES)}
 
+INDIAN_CITIES = [
+    "Select a city...",
+    "Delhi",
+    "Mumbai",
+    "Bangalore",
+    "Hyderabad",
+    "Chennai",
+    "Kolkata",
+    "Pune",
+    "Ahmedabad",
+    "Chandigarh",
+    "Jaipur",
+    "Lucknow",
+    "Dehradun",
+    "Shimla",
+    "Solan",
+    "Noida",
+    "Gurgaon",
+]
+
+DOCTOR_SPECIALITIES = {
+    "Ophthalmologist (eye doctor)": "ophthalmologist",
+    "Optometrist (eye test / glasses)": "optometrist",
+}
+
+UI_COPY: dict[str, dict[str, str]] = {
+    "English": {
+        "tagline": "Exploratory Digital Eye Strain Screening, Blink Checks & Evidence-Based Ergonomics",
+        "disclaimer": MEDICAL_DISCLAIMER,
+        "risk_header": "📊 Clinical Symptom & Habit Risk Assessment",
+        "doctor_header": "🩺 Find a Doctor (India)",
+        "remedies_header": "🌿 Ayurvedic & Traditional Remedies",
+        "refs_header": "📚 Scientific References & Evidence Summary",
+        "dpdp_title": "Privacy Notice (India DPDP Act 2023)",
+        "dpdp_body": (
+            "Your habit inputs and symptom ratings are evaluated locally in your browser session. "
+            "No personal identifiers (no name, email, phone number, or user ID) are collected or stored. "
+            "If you explicitly check the optional contribution box, only your anonymous habit and symptom selections are saved to improve the exploratory model."
+        ),
+    },
+    "हिन्दी (Hindi)": {
+        "tagline": "डिजिटल आई स्ट्रेन जांच, लाइव ब्लिंक टेस्ट और प्रमाण-आधारित नेत्र सुरक्षा",
+        "disclaimer": "केवल जानकारी के लिए। यह कोई चिकित्सकीय निदान या उपचार नहीं है। (Information only. Not a diagnosis or treatment.)",
+        "risk_header": "📊 लक्षण और स्क्रीन आदत जोखिम मूल्यांकन (Clinical Risk Assessment)",
+        "doctor_header": "🩺 डॉक्टर खोजें — Find a Doctor (भारत)",
+        "remedies_header": "🌿 आयुर्वेदिक और पारंपरिक उपाय (Ayurvedic & Traditional Remedies)",
+        "refs_header": "📚 वैज्ञानिक संदर्भ और प्रमाण सारांश (References)",
+        "dpdp_title": "गोपनीयता सूचना (भारत DPDP अधिनियम 2023)",
+        "dpdp_body": (
+            "आपकी आदतें और लक्षण केवल आपके ब्राउज़र सत्र में जांचे जाते हैं। "
+            "कोई व्यक्तिगत पहचान (नाम, ईमेल, फ़ोन या आईडी) एकत्र या संग्रहीत नहीं की जाती है। "
+            "केवल आपकी स्पष्ट सहमति देने पर ही अनाम आदत और लक्षण डेटा मॉडल सुधार के लिए सहेजा जाता है।"
+        ),
+    },
+}
+
+
+def build_practo_url(city: str, speciality_label: str) -> str:
+    """Construct a safe Practo directory URL containing only city and speciality."""
+    cleaned_city = (city or "").strip()
+    if not cleaned_city or cleaned_city == "Select a city...":
+        return "https://www.practo.com/"
+
+    city_slug = re.sub(r"[^a-z0-9-]+", "-", cleaned_city.lower()).strip("-")
+    if not city_slug:
+        return "https://www.practo.com/"
+
+    spec_slug = DOCTOR_SPECIALITIES.get(speciality_label, "ophthalmologist")
+    return f"https://www.practo.com/{city_slug}/{spec_slug}"
+
 
 @st.cache_resource
 def load_model(model_path: str, modified_time: float) -> dict:
@@ -93,7 +189,40 @@ def load_model(model_path: str, modified_time: float) -> dict:
     return joblib.load(model_path)
 
 
+def _get_lang_text(key: str) -> str:
+    lang = st.session_state.get("ui_language", "English")
+    return UI_COPY.get(lang, UI_COPY["English"]).get(key, UI_COPY["English"][key])
+
+
+def _get_configured_admin_password() -> str | None:
+    try:
+        if "admin" in st.secrets and "password" in st.secrets["admin"]:
+            return str(st.secrets["admin"]["password"])
+        if "admin_password" in st.secrets:
+            return str(st.secrets["admin_password"])
+    except Exception:
+        pass
+    return None
+
+
+def _run_startup_retrain_once() -> None:
+    """Check storage on app startup so container restarts preserve retrained state."""
+    if st.session_state.get("_startup_retrain_checked", False):
+        return
+    st.session_state["_startup_retrain_checked"] = True
+    try:
+        res = maybe_retrain_model(force=False)
+        if res.get("status") == "accepted":
+            load_model.clear()
+            st.session_state["_startup_retrain_notice"] = (
+                f"Startup retrain updated live model to v{res['version']} (N={res['rows_used']})."
+            )
+    except Exception:
+        pass
+
+
 def _ensure_session_state() -> None:
+    st.session_state.setdefault("ui_language", "English")
     st.session_state.setdefault("blink_monitor", None)
     st.session_state.setdefault("last_blink_report", None)
     st.session_state.setdefault("habit_entries", [])
@@ -107,17 +236,124 @@ def _ensure_session_state() -> None:
     st.session_state.setdefault("timer_complete", False)
     st.session_state.setdefault("last_risk_assessment", None)
     st.session_state.setdefault("audio_enabled", True)
-    st.session_state.setdefault("reader_font_size", "Medium (16px)")
-    st.session_state.setdefault("reader_high_contrast", False)
     st.session_state.setdefault("exercises_completed_today", 0)
     st.session_state.setdefault("strict_interlock", False)
+    st.session_state.setdefault("admin_authenticated", False)
     ensure_gamification_state()
 
 
-def _render_sidebar() -> None:
+def _render_evidence_legend(dark: bool = True) -> None:
+    chips = []
+    for meta in EVIDENCE_GRADES.values():
+        bg = meta["bg_dark"] if dark else meta["bg_light"]
+        fg = "#F8FAFC" if dark else meta["text_light"]
+        chips.append(
+            f'<span style="display:inline-block; background:{bg}; border:1px solid {meta["color"]}; '
+            f'color:{fg}; font-size:0.74rem; padding:4px 9px; border-radius:6px; margin:3px 6px 3px 0;">'
+            f'<strong style="color:{meta["color"]};">{meta["label"]}:</strong> {meta["description"]}</span>'
+        )
+    st.html(
+        f'<div style="margin: 8px 0 14px 0;">'
+        f'<div style="font-size:0.78rem; font-weight:700; color:#94A3B8; text-transform:uppercase; margin-bottom:4px;">Evidence Grade Legend</div>'
+        f'{"".join(chips)}</div>'
+    )
+
+
+def _render_admin_panel() -> None:
+    with st.expander("🔐 Admin: Submissions & Model Control", expanded=False):
+        configured_pw = _get_configured_admin_password()
+        if not configured_pw:
+            st.info(
+                "Admin password not configured. Add `[admin]` with `password = \"...\"` in "
+                "`.streamlit/secrets.toml` or Streamlit Cloud Secrets to enable admin management."
+            )
+            return
+
+        if not st.session_state.get("admin_authenticated", False):
+            entered_pw = st.text_input("Admin Password", type="password", key="admin_pw_input")
+            if st.button("Unlock Admin Panel", use_container_width=True, key="admin_unlock_btn"):
+                if hmac.compare_digest(entered_pw, configured_pw):
+                    st.session_state["admin_authenticated"] = True
+                    st.rerun()
+                else:
+                    st.error("Incorrect admin password.")
+            return
+
+        if st.button("Lock Admin Panel", use_container_width=True, key="admin_lock_btn"):
+            st.session_state["admin_authenticated"] = False
+            st.rerun()
+
+        subs_df, backend_name, is_fallback, warn_msg = load_submissions()
+        st.caption(f"Storage backend: **{backend_name}** | Saved rows: **{len(subs_df)}**")
+        if is_fallback and warn_msg:
+            st.warning(warn_msg)
+
+        if not subs_df.empty:
+            display_df = subs_df.reset_index().rename(columns={"index": "Row #"})
+            st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+            delete_indices = st.multiselect(
+                "Select Row # to Delete",
+                options=list(range(len(subs_df))),
+                key="admin_delete_rows_select",
+            )
+            if st.button("🗑️ Delete Selected Row(s)", use_container_width=True, key="admin_delete_btn"):
+                ok, msg = delete_submission_rows(delete_indices)
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+        else:
+            st.caption("No new user-contributed rows saved yet.")
+
+        st.markdown("**Retrain & Rollback Controls**")
+        col_r1, col_r2 = st.columns(2)
+        with col_r1:
+            if st.button("⚡ Force Retrain", use_container_width=True, key="admin_force_retrain"):
+                res = maybe_retrain_model(force=True)
+                load_model.clear()
+                if res.get("status") == "accepted":
+                    st.success(f"Retrained -> v{res['version']} (MAE {res['candidate_mae']:.3f})")
+                elif res.get("status") == "rejected":
+                    st.warning(f"Gate rejected candidate: {res.get('reason')}")
+                else:
+                    st.info(res.get("reason", "Retrain check finished."))
+                st.rerun()
+        with col_r2:
+            if st.button("📏 Check 20-Row Gate", use_container_width=True, key="admin_check_retrain"):
+                res = maybe_retrain_model(force=False)
+                load_model.clear()
+                st.info(f"Result: {res.get('status')} — {res.get('reason')}")
+
+        versions = list_model_versions()
+        if versions:
+            ver_options = [v["version"] for v in versions]
+            target_ver = st.selectbox(
+                "Undo / Rollback Version",
+                options=ver_options,
+                format_func=lambda v: f"v{v}",
+                key="admin_rollback_select",
+            )
+            if st.button("↩️ Restore Selected Version", use_container_width=True, key="admin_rollback_btn"):
+                ok, msg = rollback_model_version(int(target_ver))
+                load_model.clear()
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+        logs = load_retrain_log()
+        if logs:
+            st.markdown("**Recent Retrain Log**")
+            st.dataframe(pd.DataFrame(logs[-8:][::-1]), use_container_width=True, hide_index=True)
+
+
+def _render_sidebar(model_status: dict) -> None:
     with st.sidebar:
         st.html(
-            """<div style="display:flex; align-items:center; gap:12px; margin-bottom: 12px; padding: 4px 0;">
+            """<div style="display:flex; align-items:center; gap:12px; margin-bottom: 10px; padding: 4px 0;">
 <div style="width:42px; height:42px; border-radius:12px; background:linear-gradient(135deg, #0284C7, #06B6D4); display:flex; align-items:center; justify-content:center; font-size:22px; box-shadow:0 0 18px rgba(6,182,212,0.45); border:1px solid rgba(255,255,255,0.2);">👁️</div>
 <div>
 <div style="font-size:1.2rem; font-weight:800; color:#FFFFFF; letter-spacing:-0.03em;">AsthenoZero</div>
@@ -125,7 +361,18 @@ def _render_sidebar() -> None:
 </div>
 </div>"""
         )
-        st.caption("Investigational precision health-tech platform for digital asthenopia and ocular ergonomics.")
+
+        # Optional Hindi language toggle (Change 7F)
+        lang_choice = st.radio(
+            "🌐 Language / भाषा",
+            ["English", "हिन्दी (Hindi)"],
+            index=0 if st.session_state.get("ui_language", "English") == "English" else 1,
+            horizontal=True,
+            key="sidebar_lang_radio",
+        )
+        st.session_state["ui_language"] = lang_choice
+
+        st.caption(_get_lang_text("disclaimer"))
         st.divider()
 
         render_gamification_sidebar()
@@ -135,29 +382,37 @@ def _render_sidebar() -> None:
         audio_toggle = st.checkbox(
             "Enable chime on timer completion",
             value=st.session_state["audio_enabled"],
-            help="Plays a pleasant Web Audio chime when the 20-20-20 or focus timer completes.",
+            help="Plays a synthetic Web Audio chime when the timer finishes.",
+            key="sidebar_audio_chk",
         )
         st.session_state["audio_enabled"] = audio_toggle
 
-        if st.button("🔔 Test Notification Chime", help="Play a sample notification chime", use_container_width=True):
+        if st.button("🔔 Test Notification Chime", use_container_width=True, key="sidebar_test_chime"):
             trigger_audio_chime("focus_complete")
             st.toast("Playing synthetic medical chime...", icon="🔔")
 
         st.divider()
-        st.markdown("### 🩺 Diagnostic Engine")
+        mae_text = f"{model_status['cv_mae']:.2f}" if model_status.get("cv_mae") is not None else "2.40"
+        st.markdown("### 🤖 Live Model Status")
         st.html(
-            """<div class="clinical-card" style="padding: 14px 16px !important; margin-bottom: 10px !important;">
-<div style="font-size: 0.8rem; line-height: 1.8; color: #94A3B8;">
-<div><span style="color:#38BDF8; font-weight:700;">● ML Regressor:</span> Ridge (CV MAE 2.40)</div>
-<div><span style="color:#34D399; font-weight:700;">● Eye Tracking:</span> MediaPipe Face Mesh</div>
-<div><span style="color:#FBBF24; font-weight:700;">● Break Regimen:</span> 20-20-20 Ophthalmic</div>
-<div><span style="color:#A78BFA; font-weight:700;">● Data Privacy:</span> In-Memory Isolation</div>
+            f"""<div class="clinical-card" style="padding: 12px 14px !important; margin-bottom: 10px !important;">
+<div style="font-size: 0.79rem; line-height: 1.75; color: #CBD5E1;">
+<div><span style="color:#38BDF8; font-weight:700;">● Version:</span> v{model_status['version']} (Ridge)</div>
+<div><span style="color:#34D399; font-weight:700;">● Training Rows:</span> N = {model_status['training_rows']}</div>
+<div><span style="color:#FBBF24; font-weight:700;">● CV MAE:</span> {mae_text} pts</div>
+<div><span style="color:#A78BFA; font-weight:700;">● Last Retrain:</span> {model_status['last_retrain_date']}</div>
+<div><span style="color:#38BDF8; font-weight:700;">● Gate Result:</span> {model_status['gate_result']}</div>
 </div>
 </div>"""
         )
 
+        with st.expander(f"🔒 {_get_lang_text('dpdp_title')}", expanded=False):
+            st.write(_get_lang_text("dpdp_body"))
+
+        _render_admin_panel()
+
         st.divider()
-        st.markdown("### 📚 Clinical Documentation")
+        st.markdown("### 📚 User Guide")
         if MANUAL_PATH.exists():
             st.download_button(
                 "📥 Download User Manual (PDF)",
@@ -165,70 +420,46 @@ def _render_sidebar() -> None:
                 file_name="asthenozero_user_manual.pdf",
                 mime="application/pdf",
                 use_container_width=True,
+                key="sidebar_manual_dl",
             )
-        else:
-            st.caption("PDF user manual is available in the output directory.")
 
-        st.divider()
-        with st.expander("🔬 Model Validation & Telemetry (Examiner)", expanded=False):
-            st.caption("Grouped 5-Fold Cross-Validation Metrics & Permutation Importance for technical evaluators.")
-            results_table = pd.DataFrame(
-                [
-                    {"Model Architecture": "Mean Dummy Baseline", "MAE": "2.63 ± 0.27", "RMSE": "3.18", "R²": "-0.03"},
-                    {"Model Architecture": "L2 Ridge (alpha=5.0)", "MAE": "2.40 ± 0.32", "RMSE": "2.88", "R²": "0.15"},
-                    {"Model Architecture": "Random Forest Regressor", "MAE": "2.47 ± 0.33", "RMSE": "2.96", "R²": "0.11"},
-                ]
-            )
-            st.dataframe(results_table, use_container_width=True, hide_index=True)
-            st.markdown(
-                """**Top Predictive Drivers:**
-1. **Sleep Category** (`+0.086` Mean MAE Increase)
-2. **Vision Correction** (`+0.077` Mean MAE Increase)
-3. **Screen Exposure** (`+0.041` Mean MAE Increase)
-4. **Primary Display** (`+0.032` Mean MAE Increase)
-"""
-            )
-            st.caption("Evaluated on N=139 survey cohort with grouped cross-validation.")
-
-        st.divider()
         st.html(
-            """<div style="font-size: 0.72rem; color: #64748B; line-height: 1.5; padding: 4px;">
-<strong>Educational Notice:</strong> AsthenoZero is an investigational screening tool for personal reflection. It does not diagnose medical conditions or substitute for professional ophthalmic examination.
-</div>
-<div style="font-size: 0.76rem; color: #94A3B8; line-height: 1.6; padding: 6px 4px 2px 4px; border-top: 1px solid rgba(255,255,255,0.08); margin-top: 8px;">
+            """<div style="font-size: 0.74rem; color: #94A3B8; line-height: 1.6; padding: 6px 4px 2px 4px; border-top: 1px solid rgba(255,255,255,0.08); margin-top: 8px;">
 <div><strong>Author:</strong> <span style="color:#F8FAFC; font-weight:600;">Akansha Kashyap</span></div>
 <div style="margin-top: 3px;"><a href="https://www.linkedin.com/in/akansha-kashyap-b6a32b362" target="_blank" style="color:#38BDF8; text-decoration:none; font-weight:500;">🔗 View LinkedIn Profile</a></div>
-<div style="font-size: 0.68rem; color: #64748B; margin-top: 3px;">License: Permissive Open-Source &bull; &copy; 2026</div>
+<div style="font-size: 0.68rem; color: #64748B; margin-top: 3px;">License: MIT License &bull; &copy; 2026</div>
 </div>"""
         )
 
 
-def _render_hero_banner() -> None:
+def _render_hero_banner(model_status: dict) -> None:
     streak_badges = render_top_navbar_badges()
+    mae_val = f"{model_status['cv_mae']:.2f}" if model_status.get("cv_mae") is not None else "2.40"
     st.html(
         f"""<div class="premium-navbar">
 <div class="brand-identity">
 <div class="brand-logo-icon">👁️</div>
 <div>
 <div class="brand-title">AsthenoZero <span class="pro-pill">PRO CLINICAL v2.5</span></div>
-<div class="brand-tagline">Precision Digital Asthenopia Screening, Real-time Blink Diagnostics & Ocular Ergonomics</div>
+<div class="brand-tagline">{_get_lang_text('tagline')}</div>
 </div>
 </div>
 <div class="telemetry-badges">
 {streak_badges}
-<span class="telemetry-pill">● L2 Ridge Model (MAE 2.40)</span>
-<span class="telemetry-pill">● Zero Data Retention</span>
+<span class="telemetry-pill">● Ridge v{model_status['version']} (N={model_status['training_rows']}, MAE {mae_val})</span>
+<span class="telemetry-pill">● Zero Camera Frame Storage</span>
 </div>
 </div>"""
     )
 
 
-def _render_survey_estimate() -> None:
-    st.markdown("### 📊 Clinical Symptom & Habit Risk Assessment")
+def _render_survey_estimate(model_status: dict) -> None:
+    st.markdown(f"### {_get_lang_text('risk_header')}")
     st.write(
-        "Evaluate your daily digital device habits to calculate your estimated digital eye strain "
-        "(asthenopia) risk score, identify behavioral risk drivers, and generate a tailored clinical care plan."
+        "Evaluate your daily digital device habits to estimate your exploratory digital eye strain "
+        "band, review habit indicators, and download an evidence-graded report."
     )
+    st.caption(f"⚕️ **{MEDICAL_DISCLAIMER}**")
 
     if not MODEL_PATH.exists():
         st.error(
@@ -240,6 +471,16 @@ def _render_survey_estimate() -> None:
     artifact = load_model(str(MODEL_PATH), MODEL_PATH.stat().st_mtime)
     model = artifact["model"]
     cv_metrics = artifact["cv_metrics"]
+    model_features = list(artifact.get("features", []))
+    uses_nightlight_feature = bool(
+        artifact.get("uses_nightlight_feature", "nightlight_mode" in model_features)
+    )
+    learned_blue_light_option = bool(artifact.get("learned_blue_light_option", False))
+    training_rows = int(model_status.get("training_rows", 139))
+
+    backend_name, is_fallback, fallback_warning = detect_storage_backend()
+    if is_fallback and fallback_warning:
+        st.warning(fallback_warning)
 
     preset_choice = st.selectbox(
         "⚡ Quick Occupational Archetype (Auto-Fill Profile)",
@@ -251,7 +492,7 @@ def _render_survey_estimate() -> None:
             "Ergonomically Mindful (3 hrs screen, 8h sleep, frequent breaks)",
         ],
         index=0,
-        help="Select a typical occupational archetype to populate input parameters instantly.",
+        key="preset_archetype",
     )
 
     if "Software Engineer" in preset_choice:
@@ -270,50 +511,83 @@ def _render_survey_estimate() -> None:
     with col_inputs:
         with st.form("survey_clinical_form"):
             st.markdown("#### Patient Habit Profile")
-            age_group = st.selectbox("Age Cohort", AGE_GROUPS, index=def_age, help="Age group of the user")
-            screen_time = st.selectbox(
-                "Average Daily Screen Exposure",
-                SCREEN_TIME,
-                index=def_screen,
-                help="Cumulative hours spent on digital displays per day",
-            )
-            sleep = st.selectbox(
-                "Nightly Sleep Duration",
-                SLEEP,
-                index=def_sleep,
-                help="Average restorative sleep obtained per night",
-            )
-            breaks = st.selectbox(
-                "Micro-Breaks Per Hour of Continuous Screen Use",
-                BREAKS,
-                index=def_breaks,
-                help="Frequency of pauses (>20 seconds) per continuous hour of viewing",
-            )
-            device = st.selectbox(
-                "Primary Screen Device",
-                DEVICES,
-                index=def_device,
-                help="Device accounting for majority of daily visual engagement",
-            )
+            age_group = st.selectbox("Age Cohort", AGE_GROUPS, index=def_age)
+            screen_time = st.selectbox("Average Daily Screen Exposure", SCREEN_TIME, index=def_screen)
+            sleep = st.selectbox("Nightly Sleep Duration", SLEEP, index=def_sleep)
+            breaks = st.selectbox("Micro-Breaks Per Hour of Continuous Screen Use", BREAKS, index=def_breaks)
+            device = st.selectbox("Primary Screen Device", DEVICES, index=def_device)
             vision_correction = st.selectbox(
-                "Corrective Lenses Worn",
+                "Do you wear glasses?",
                 VISION_CORRECTION,
                 index=def_vis,
-                help="Whether you wear prescription glasses or contact lenses during screen work",
+                help=(
+                    "Select 'Yes' for prescription glasses/contacts, 'No' for no corrective lenses, "
+                    "or 'Blue-light / computer glasses (no power)'."
+                ),
             )
-            calculate_btn = st.form_submit_button("🩺 Compute Clinical Assessment", type="primary", use_container_width=True)
+            wears_contact_lenses = st.checkbox(
+                "I wear contact lenses (optional — shows contact-lens hygiene guidance)",
+                value=False,
+            )
+            if not learned_blue_light_option:
+                st.caption(
+                    f"Note: '{BLUE_LIGHT_OPTION}' is not yet learned by the model and is mapped to 'No' "
+                    "for prediction while saved raw for future retraining. Per Cochrane (2023), blue-light lenses may not reduce eye strain."
+                )
+
+            nightlight_mode = st.selectbox(
+                "Do you use the Nightlight / night mode option while using your device?",
+                NIGHTLIGHT_OPTIONS,
+                index=1,
+                help="Saved for future model training once threshold is reached. Does not currently alter prediction.",
+            )
+            st.caption(
+                "Note: Nightlight / night mode is saved with submissions and not used as a model input yet. "
+                "Lab research (Schollhorn et al., 2023) linked lower evening melanopic screen light to sleep onset, "
+                "not reduced eye strain."
+            )
+
+            with st.expander("🤝 Contribute my response to improve the model (Optional)", expanded=False):
+                st.info(
+                    f"**{_get_lang_text('dpdp_title')}:** If checked, only your anonymous habit choices above and "
+                    "the 5 symptom frequency ratings below are stored (storage: "
+                    f"`{backend_name}`). **No name, email, phone number, or personal ID is collected.**"
+                )
+                contribute_consent = st.checkbox(
+                    "I consent to contribute my anonymized habit & symptom answers to improve the AsthenoZero model (DPDP Act 2023).",
+                    value=False,
+                    key="contribute_consent_chk",
+                )
+                symptom_answers = {
+                    col: st.selectbox(label, FREQUENCY_VALUES, index=0, key=f"contrib_{col}")
+                    for label, col in SYMPTOMS
+                }
+
+            calculate_btn = st.form_submit_button(
+                "🩺 Compute Clinical Assessment",
+                type="primary",
+                use_container_width=True,
+            )
 
     if calculate_btn or st.session_state.get("last_risk_assessment") is None:
-        input_row = pd.DataFrame(
-            {
-                "age_group": [age_group],
-                "screen_time_category": [screen_time],
-                "sleep_category": [sleep],
-                "breaks_per_hour_category": [breaks],
-                "primary_device": [device],
-                "vision_correction": [vision_correction],
-            }
-        )
+        vision_for_model = vision_correction
+        used_blue_light_fallback = False
+        if vision_correction == BLUE_LIGHT_OPTION and not learned_blue_light_option:
+            vision_for_model = "No"
+            used_blue_light_fallback = True
+
+        model_payload: dict[str, list[str]] = {
+            "age_group": [age_group],
+            "screen_time_category": [screen_time],
+            "sleep_category": [sleep],
+            "breaks_per_hour_category": [breaks],
+            "primary_device": [device],
+            "vision_correction": [vision_for_model],
+        }
+        if uses_nightlight_feature:
+            model_payload["nightlight_mode"] = [nightlight_mode]
+
+        input_row = pd.DataFrame(model_payload)
         predicted_score = float(model.predict(input_row)[0])
         predicted_score = max(0.0, min(15.0, predicted_score))
 
@@ -324,6 +598,9 @@ def _render_survey_estimate() -> None:
             "breaks_per_hour_category": breaks,
             "primary_device": device,
             "vision_correction": vision_correction,
+            "nightlight_mode": nightlight_mode,
+            "wears_contact_lenses": wears_contact_lenses,
+            "used_blue_light_fallback": used_blue_light_fallback,
         }
         analysis = analyze_risk_factors(
             age_group=age_group,
@@ -333,14 +610,58 @@ def _render_survey_estimate() -> None:
             device=device,
             vision_correction=vision_correction,
             estimated_score=predicted_score,
+            nightlight_mode=nightlight_mode,
         )
         st.session_state["last_risk_assessment"] = {
             "habit_dict": habit_dict,
             "analysis": analysis,
             "predicted_score": predicted_score,
         }
+        st.session_state["survey_prediction"] = {"predicted_score": predicted_score}
+
         if calculate_btn:
             award_coins(10, "Clinical Risk Assessment")
+            if contribute_consent:
+                total_sym = sum(FREQUENCY_SCORES[val] for val in symptom_answers.values())
+                submission_row = {
+                    "submitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "consent_dpdp": True,
+                    "age_group": age_group,
+                    "screen_time_category": screen_time,
+                    "sleep_category": sleep,
+                    "breaks_per_hour_category": breaks,
+                    "primary_device": device,
+                    "vision_correction": vision_correction,
+                    "nightlight_mode": nightlight_mode,
+                    **symptom_answers,
+                    "exploratory_symptom_score": total_sym,
+                }
+                ok, used_backend, used_fb, save_msg = append_submission(submission_row)
+                if ok:
+                    st.session_state["last_contribution_notice"] = (
+                        "warning" if used_fb else "success",
+                        save_msg,
+                    )
+                    retrain_res = maybe_retrain_model(force=False)
+                    if retrain_res.get("status") == "accepted":
+                        load_model.clear()
+                        st.session_state["last_retrain_toast"] = (
+                            f"Model retrained automatically -> v{retrain_res['version']} (N={retrain_res['rows_used']})!"
+                        )
+                    elif retrain_res.get("status") == "rejected":
+                        st.session_state["last_retrain_toast"] = (
+                            f"Retrain candidate rejected by quality gate: {retrain_res.get('reason')}"
+                        )
+
+    if "last_contribution_notice" in st.session_state:
+        lvl, msg = st.session_state.pop("last_contribution_notice")
+        if lvl == "warning":
+            st.warning(msg)
+        else:
+            st.success(msg)
+
+    if "last_retrain_toast" in st.session_state:
+        st.info(st.session_state.pop("last_retrain_toast"))
 
     cached = st.session_state.get("last_risk_assessment")
     if cached:
@@ -348,12 +669,16 @@ def _render_survey_estimate() -> None:
         habit_dict = cached["habit_dict"]
         score = cached["predicted_score"]
 
+        if habit_dict.get("vision_correction") == BLUE_LIGHT_OPTION and habit_dict.get("used_blue_light_fallback"):
+            st.info(
+                f"ℹ️ **{BLUE_LIGHT_OPTION}** is not yet learned by the model, so it was mapped to **'No'** "
+                "for this prediction while preserving your raw selection for future retraining."
+            )
+
         with col_gauge:
-            st.markdown("#### Clinical Risk Stratification")
-            # Dedicated high-tech vector gauge
+            st.markdown("#### Exploratory Strain Meter")
             st.html(render_risk_gauge_svg(score))
 
-            # Cohort comparison
             screen_hours_map = {
                 "Less than 2 hours": 1.5,
                 "2-4 hours": 3.0,
@@ -368,10 +693,13 @@ def _render_survey_estimate() -> None:
                 "7-8 hours": 7.5,
                 "More than 8 hours": 8.5,
             }
+            extra_df, _, _, _ = load_submissions()
             cohort_comp = get_cohort_comparison(
                 screen_hours=screen_hours_map.get(habit_dict["screen_time_category"], 6.0),
                 sleep_hours=sleep_hours_map.get(habit_dict["sleep_category"], 7.0),
+                extra_rows=extra_df if not extra_df.empty else None,
             )
+            live_cohort_n = max(training_rows, cohort_comp.get("cohort_size", training_rows))
 
             st.html(
                 f"""<div class="clinical-card" style="margin-top: 14px; font-size: 0.88rem;">
@@ -385,21 +713,18 @@ def _render_survey_estimate() -> None:
 <span style="font-weight:700; color:#F8FAFC;">{cohort_comp['sleep_percentile']}</span>
 </div>
 <div style="font-size: 0.75rem; color: #64748B; margin-top: 8px;">
-Percentile rankings calibrated against N=139 clinical research survey participants.
+Percentiles calibrated against N = {live_cohort_n} survey responses.
 </div>
 </div>"""
             )
 
-        # Contributory Factor Breakdown
         st.markdown("---")
-        st.markdown("#### Behavioral Risk & Protective Telemetry")
+        st.markdown("#### Behavioral Risk & Protective Indicators")
         factor_col1, factor_col2 = st.columns(2, gap="medium")
 
         with factor_col1:
             st.html(
-                """<div style="font-size: 0.95rem; font-weight: 700; color: #F87171; margin-bottom: 10px; display:flex; align-items:center; gap:6px;">
-<span>⚠️</span> Contributory Risk Drivers
-</div>"""
+                """<div style="font-size: 0.95rem; font-weight: 700; color: #F87171; margin-bottom: 10px;">⚠️ Contributory Habit Drivers</div>"""
             )
             drivers = analysis.get("risk_drivers", [])
             if drivers:
@@ -418,9 +743,7 @@ Percentile rankings calibrated against N=139 clinical research survey participan
 
         with factor_col2:
             st.html(
-                """<div style="font-size: 0.95rem; font-weight: 700; color: #34D399; margin-bottom: 10px; display:flex; align-items:center; gap:6px;">
-<span>🛡️</span> Protective Visual Habits
-</div>"""
+                """<div style="font-size: 0.95rem; font-weight: 700; color: #34D399; margin-bottom: 10px;">🛡️ Protective Visual Habits</div>"""
             )
             protectives = analysis.get("protective_factors", [])
             if protectives:
@@ -434,35 +757,39 @@ Percentile rankings calibrated against N=139 clinical research survey participan
             else:
                 st.info("Consider adopting regular micro-breaks and screen-free sleep routines.")
 
-        # Tailored Clinical Action Plan
+        # Tailored Action Plan with verified source badges
         st.markdown("---")
-        st.markdown("#### 📋 Tailored Clinical Action Plan")
+        st.markdown("#### 📋 Evidence-Referenced Action Plan")
         for rec in analysis.get("clinical_recommendations", []):
             priority_color = "#EF4444" if rec["priority"] == "High" else "#06B6D4"
+            src_html = format_source_links_html(rec.get("source_ids", []), dark=True)
             st.html(
                 f"""<div class="clinical-card" style="border-left: 4px solid {priority_color} !important; padding: 16px 20px !important; margin-bottom: 12px !important;">
 <div style="display:flex; justify-content: space-between; align-items:center; flex-wrap:wrap; gap:6px;">
 <span style="font-size: 0.72rem; font-weight: 800; text-transform: uppercase; color: {priority_color}; letter-spacing:0.06em;">
 {rec['category']} &bull; {rec['priority']} Priority
 </span>
-<span style="font-size: 0.72rem; color: #64748B; font-style: italic;">{rec['evidence']}</span>
 </div>
 <div style="font-weight: 700; font-size: 1.05rem; color: #F8FAFC; margin: 6px 0;">{rec['title']}</div>
-<div style="font-size: 0.88rem; color: #CBD5E1; line-height: 1.6;">{rec['action']}</div>
+<div style="font-size: 0.88rem; color: #CBD5E1; line-height: 1.6; margin-bottom: 8px;">{rec['action']}</div>
+<div>{src_html}</div>
 </div>"""
             )
 
-        # Assessment Report Generation
+        # Report Export & Model Diagnostics
         st.markdown("---")
         report_col1, report_col2 = st.columns([1, 1], gap="medium")
         with report_col1:
-            st.markdown("#### 📄 Clinical Assessment Report")
-            st.caption("Generate a publication-grade printable clinical summary report.")
+            st.markdown("#### 📄 Printable Assessment Report")
+            st.caption(
+                f"{MEDICAL_DISCLAIMER} Includes habit table, remedies with inline illustrations, and full references."
+            )
 
             report_html = generate_clinical_html_report(
                 habit_data=habit_dict,
                 risk_analysis=analysis,
                 blink_data=st.session_state.get("last_blink_report"),
+                model_status=model_status,
             )
             st.download_button(
                 "📥 Download Clinical Report (HTML / Printable PDF)",
@@ -471,227 +798,107 @@ Percentile rankings calibrated against N=139 clinical research survey participan
                 mime="text/html",
                 type="primary",
                 use_container_width=True,
-                help="Open in your browser and use Ctrl+P to save or print as PDF.",
             )
 
         with report_col2:
-            st.markdown("#### 🔍 Model Diagnostics")
+            st.markdown("#### 🔍 Live Model Diagnostics")
             st.html(
                 f"""<div class="clinical-card" style="font-size: 0.85rem; color: #94A3B8;">
-<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Cross-Validation Mean MAE:</span> {cv_metrics['mae_mean']:.2f} score points</div>
-<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Fold-to-Fold Standard Deviation:</span> ±{cv_metrics['mae_sd']:.2f} points</div>
-<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Training Cohort:</span> N=139 survey responses</div>
-<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Algorithm:</span> L2 Ridge (alpha=5.0)</div>
+<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Model Version:</span> v{model_status['version']} (L2 Ridge, alpha=5.0)</div>
+<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Training Rows:</span> N = {training_rows} survey responses</div>
+<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Cross-Validation MAE:</span> {cv_metrics['mae_mean']:.2f} &plusmn; {cv_metrics['mae_sd']:.2f} score points</div>
+<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Last Retrain Date:</span> {model_status['last_retrain_date']}</div>
+<div style="padding:4px 0;"><span style="color:#F8FAFC; font-weight:600;">&bull; Last Gate Result:</span> {model_status['gate_result']}</div>
 </div>"""
             )
 
-        # Sub-tabs for Clinical Care: Conditions & Nutrition
+        # Sub-tabs: Eye Comfort Tiers & Evidence-Graded Diet
         st.markdown("---")
-        st.markdown("### 🧬 Personalized Ophthalmic Care & Pathology Protocols")
-        st.caption("Evidence-based clinical condition stratification and targeted nutritional prescriptions tailored to your workstation telemetry:")
+        st.markdown("### 🧬 Eye Comfort Areas & Nutrition Evidence")
         vulnerable_conditions = get_vulnerable_conditions(habit_dict, score)
         diet_plan = get_ophthalmic_dietary_protocol(habit_dict, score)
 
-        care_tab_conditions, care_tab_nutrition = st.tabs([
-            f"🩺 Potential Eye Conditions ({len(vulnerable_conditions)} Flagged)",
-            f"🥗 Targeted Eye Nutrition & Diet ({len(diet_plan)} Nutrients)",
-        ])
+        care_tab_conditions, care_tab_nutrition = st.tabs(
+            [
+                f"🩺 Eye Comfort Indicators ({len(vulnerable_conditions)} Areas)",
+                f"🥗 Eye Nutrition & Diet ({len(diet_plan)} Items)",
+            ]
+        )
 
-        # TAB A: Potential Eye Conditions
         with care_tab_conditions:
-            # Top Visual Pathology Quick-Scan Banner
-            p_b1, p_b2, p_b3, p_b4 = st.columns(4)
-            with p_b1:
-                st.html(
-                    f"""<div class="clinical-card" style="text-align:center; padding:10px 12px !important; margin-bottom:12px !important;">
-<div style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Flagged Risks</div>
-<div style="font-size:1.35rem; font-weight:800; color:#EF4444;">{len(vulnerable_conditions)} Conditions</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Telemetry-Matched</div>
-</div>"""
-                )
-            with p_b2:
-                st.html(
-                    """<div class="clinical-card" style="text-align:center; padding:10px 12px !important; margin-bottom:12px !important;">
-<div style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Tear Film Status</div>
-<div style="font-size:1.35rem; font-weight:800; color:#F59E0B;">TBUT &lt; 5s</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Rapid Evaporation</div>
-</div>"""
-                )
-            with p_b3:
-                st.html(
-                    """<div class="clinical-card" style="text-align:center; padding:10px 12px !important; margin-bottom:12px !important;">
-<div style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Ciliary Muscle</div>
-<div style="font-size:1.35rem; font-weight:800; color:#38BDF8;">Tonic Spasm</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Near-Point Lock</div>
-</div>"""
-                )
-            with p_b4:
-                st.html(
-                    """<div class="clinical-card" style="text-align:center; padding:10px 12px !important; margin-bottom:12px !important;">
-<div style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Primary Defense</div>
-<div style="font-size:1.35rem; font-weight:800; color:#10B981;">4-Phase Drills</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Gland Squeeze &amp; Rest</div>
-</div>"""
-                )
-
+            st.caption(
+                f"**{MEDICAL_DISCLAIMER}** Indicators below show Low / Moderate / High habit-based tiers — **not** medical probabilities."
+            )
             cond_cols = st.columns(2)
             for idx, cond in enumerate(vulnerable_conditions):
                 with cond_cols[idx % 2]:
                     badge_color = cond.get("badge_color", "#F59E0B")
-                    risk_pct = cond.get("risk_pct", 60)
-                    short_sum = cond.get("short_summary", cond.get("etiology", ""))
+                    tier = cond.get("risk_tier", "Moderate")
                     tags = cond.get("visual_tags", [])
                     tag_chips = "".join(
-                        f"""<span style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); color:#E2E8F0; font-size:0.75rem; padding:2px 8px; border-radius:12px; margin:2px 4px 2px 0; display:inline-block;">⚡ {t}</span>"""
+                        f'<span style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); color:#E2E8F0; font-size:0.75rem; padding:2px 8px; border-radius:12px; margin:2px 4px 2px 0; display:inline-block;">{t}</span>'
                         for t in tags
                     )
-                    symptom_chips = "".join(
-                        f"""<span style="background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.25); color:#FCA5A5; font-size:0.75rem; padding:2px 8px; border-radius:12px; margin:2px 4px 2px 0; display:inline-block;">⚠️ {s}</span>"""
-                        for s in cond["hallmark_symptoms"]
-                    )
-                    rx_short = cond.get("rx_short", cond.get("prevention", ""))
+                    src_chips = format_source_links_html(cond.get("source_ids", []), dark=True)
 
                     st.html(
                         f"""<div class="clinical-card" style="border-left: 4px solid {badge_color} !important; margin-bottom: 8px !important;">
-<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 6px;">
-    <strong style="color:#F8FAFC; font-size:1.02rem;">{cond['icon']} {cond['name']}</strong>
-    <span style="font-size:0.72rem; font-weight:800; color:{badge_color}; text-transform:uppercase; background:rgba(0,0,0,0.3); padding:3px 8px; border-radius:4px; border:1px solid {badge_color};">{cond['severity']}</span>
+<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 6px; gap:8px;">
+    <strong style="color:#F8FAFC; font-size:1.0rem;">{cond['icon']} {cond['name']}</strong>
+    <span style="font-size:0.72rem; font-weight:800; color:{badge_color}; text-transform:uppercase; background:rgba(0,0,0,0.3); padding:3px 8px; border-radius:4px; border:1px solid {badge_color};">{tier} Tier</span>
 </div>
-
-<!-- Visual Risk Gauge Bar -->
-<div style="background:rgba(255,255,255,0.08); border-radius:4px; height:6px; margin:6px 0 10px 0; overflow:hidden;">
-    <div style="background:{badge_color}; width:{risk_pct}%; height:100%; border-radius:4px;"></div>
+<div style="font-size:0.72rem; color:#94A3B8; font-style:italic; margin-bottom:8px;">{cond.get('tier_note', '')}</div>
+<div style="font-size:0.86rem; color:#CBD5E1; line-height:1.45; margin-bottom:8px;">{cond['short_summary']}</div>
+<div style="margin-bottom:8px;">{tag_chips}</div>
+<div style="font-size:0.8rem; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.3); border-radius:6px; padding:7px 10px; color:#D1FAE5; margin-bottom:8px;">
+    <strong style="color:#34D399;">Practical Step:</strong> {cond['rx_short']}
 </div>
-
-<!-- 1-Line Punchy Summary -->
-<div style="font-size:0.86rem; color:#CBD5E1; line-height:1.45; margin-bottom:8px;">
-    {short_sum}
-</div>
-
-<!-- Visual Key Tags -->
-<div style="margin-bottom:8px;">
-    {tag_chips}
-</div>
-
-<!-- Symptoms as Visual Chips -->
-<div style="font-size:0.76rem; font-weight:700; color:#38BDF8; margin-bottom:3px; text-transform:uppercase; letter-spacing:0.5px;">Hallmark Symptoms:</div>
-<div style="margin-bottom:8px;">
-    {symptom_chips}
-</div>
-
-<!-- Visual Action Banner -->
-<div style="font-size:0.8rem; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.3); border-radius:6px; padding:7px 10px; color:#D1FAE5; margin-top:6px;">
-    <strong style="color:#34D399;">🛡️ Clinical Action:</strong> {rx_short}
-</div>
+<div>{src_chips}</div>
 </div>"""
                     )
 
-                    with st.expander(f"🔽 Read Full Medical Details & Mechanism • {cond['name']}", expanded=False):
-                        symptoms_bullet_html = "".join(f"<li><strong>{s}</strong></li>" for s in cond["hallmark_symptoms"])
+                    with st.expander(f"🔽 Details & Symptoms • {cond['name']}", expanded=False):
+                        bullets = "".join(f"<li>{s}</li>" for s in cond["hallmark_symptoms"])
                         st.html(
-                            f"""<div style="background:rgba(0,0,0,0.25); border-left:3px solid {badge_color}; border-radius:6px; padding:12px; margin-bottom:6px;">
-<div style="font-size:0.88rem; color:#F8FAFC; font-weight:700; margin-bottom:4px;">🔬 Pathological Mechanism &amp; Tissue Dynamics:</div>
-<div style="font-size:0.84rem; color:#CBD5E1; line-height:1.55; margin-bottom:10px;">{cond['etiology']}</div>
-<div style="font-size:0.88rem; color:#38BDF8; font-weight:700; margin-bottom:4px;">🚨 Hallmark Symptoms to Monitor:</div>
-<ul style="color:#94A3B8; font-size:0.82rem; margin:0 0 10px 18px; line-height:1.5;">
-    {symptoms_bullet_html}
-</ul>
-<div style="font-size:0.88rem; color:#34D399; font-weight:700; margin-bottom:4px;">🛡️ Clinical Prophylaxis Protocol:</div>
-<div style="font-size:0.84rem; color:#D1FAE5; background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.3); border-radius:6px; padding:8px 10px;">{cond['prevention']}</div>
+                            f"""<div style="background:rgba(0,0,0,0.25); border-left:3px solid {badge_color}; border-radius:6px; padding:12px;">
+<div style="font-size:0.86rem; color:#CBD5E1; line-height:1.55; margin-bottom:8px;">{cond['etiology']}</div>
+<ul style="color:#94A3B8; font-size:0.82rem; margin:0 0 8px 18px; line-height:1.5;">{bullets}</ul>
+<div style="font-size:0.82rem; color:#D1FAE5;"><strong>Guidance:</strong> {cond['prevention']}</div>
 </div>"""
                         )
 
-        # TAB B: Targeted Eye Nutrition & Diet
         with care_tab_nutrition:
-            # Top Visual Nutrition Quick-Scan Banner
-            n_b1, n_b2, n_b3, n_b4 = st.columns(4)
-            with n_b1:
-                st.html(
-                    """<div class="clinical-card" style="text-align:center; padding:10px 12px !important; margin-bottom:12px !important;">
-<div style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Omega-3 Lipid Flow</div>
-<div style="font-size:1.35rem; font-weight:800; color:#38BDF8;">1,200 mg</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Lowers Meibum Melting Pt</div>
-</div>"""
-                )
-            with n_b2:
-                st.html(
-                    """<div class="clinical-card" style="text-align:center; padding:10px 12px !important; margin-bottom:12px !important;">
-<div style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Blue-Light Filter</div>
-<div style="font-size:1.35rem; font-weight:800; color:#10B981;">10mg Lutein</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Internal Macular Shield</div>
-</div>"""
-                )
-            with n_b3:
-                st.html(
-                    """<div class="clinical-card" style="text-align:center; padding:10px 12px !important; margin-bottom:12px !important;">
-<div style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Daily Hydration</div>
-<div style="font-size:1.35rem; font-weight:800; color:#06B6D4;">2.5–3.0 L</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Prevents Tear Osmolarity</div>
-</div>"""
-                )
-            with n_b4:
-                st.html(
-                    """<div class="clinical-card" style="text-align:center; padding:10px 12px !important; margin-bottom:12px !important;">
-<div style="font-size:0.75rem; color:#94A3B8; text-transform:uppercase; font-weight:700;">Nocturnal Healing</div>
-<div style="font-size:1.35rem; font-weight:800; color:#A855F7;">Magnesium</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Epithelial Mitotic Repair</div>
-</div>"""
-                )
+            st.warning(f"⚕️ **{MEDICAL_DISCLAIMER}** Ask a qualified doctor before taking dietary supplements.")
+            _render_evidence_legend(dark=True)
 
             diet_cols = st.columns(2)
             for idx, d_item in enumerate(diet_plan):
                 with diet_cols[idx % 2]:
-                    food_chips = d_item.get("food_chips", [])
-                    if not food_chips and "food_sources" in d_item:
-                        food_chips = [f.strip() for f in d_item["food_sources"].split(",")]
-                    chips_html = "".join(
-                        f"""<span style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); color:#F1F5F9; font-size:0.75rem; padding:2px 7px; border-radius:10px; margin:2px 3px 2px 0; display:inline-block;">{fc}</span>"""
-                        for fc in food_chips
+                    grade_meta = get_grade_meta(d_item.get("grade", "General health"))
+                    food_chips = "".join(
+                        f'<span style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); color:#F1F5F9; font-size:0.75rem; padding:2px 7px; border-radius:10px; margin:2px 3px 2px 0; display:inline-block;">{fc}</span>'
+                        for fc in d_item.get("food_chips", [])
                     )
-                    benefit_text = d_item.get("benefit", d_item.get("clinical_mechanism", "")[:90] + "...")
-                    benefit_icon = d_item.get("benefit_icon", "✨")
+                    src_chips = format_source_links_html(d_item.get("source_ids", []), dark=True)
 
                     st.html(
-                        f"""<div class="clinical-card" style="border-left: 4px solid #06B6D4 !important; margin-bottom: 8px !important;">
-<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-    <strong style="color:#F8FAFC; font-size:1.02rem;">{d_item['icon']} {d_item['nutrient']}</strong>
-    <span style="font-size:0.72rem; font-weight:800; color:#38BDF8; background:rgba(6,182,212,0.15); padding:2px 8px; border-radius:4px; border:1px solid rgba(6,182,212,0.3);">{d_item['priority']}</span>
+                        f"""<div class="clinical-card" style="border-left: 4px solid {grade_meta['color']} !important; margin-bottom: 10px !important;">
+<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:8px;">
+    <strong style="color:#F8FAFC; font-size:1.0rem;">{d_item['icon']} {d_item['nutrient']}</strong>
+    <span style="font-size:0.72rem; font-weight:800; color:{grade_meta['color']}; background:{grade_meta['bg_dark']}; padding:2px 8px; border-radius:4px; border:1px solid {grade_meta['color']};">Grade: {grade_meta['label']}</span>
 </div>
-
-<!-- Target Daily Intake Badge -->
-<div style="display:inline-block; background:rgba(16,185,129,0.15); border:1px solid #10B981; color:#34D399; font-weight:800; font-size:0.78rem; padding:2px 9px; border-radius:12px; margin-bottom:8px;">
-    🎯 Daily Target: {d_item['dosage']}
-</div>
-
-<!-- Punchy Visual Superpower / Benefit -->
-<div style="font-size:0.86rem; color:#F8FAFC; font-weight:600; margin-bottom:8px; display:flex; align-items:center; gap:6px;">
-    <span>{benefit_icon}</span> <span>{benefit_text}</span>
-</div>
-
-<!-- Food Sources as Visual Food Badges -->
-<div style="font-size:0.76rem; font-weight:700; color:#94A3B8; margin-bottom:3px; text-transform:uppercase; letter-spacing:0.5px;">Recommended Food Sources:</div>
-<div style="margin-bottom:8px;">
-    {chips_html}
-</div>
+<div style="font-size:0.84rem; color:#F8FAFC; font-weight:600; margin-bottom:6px;">{d_item['benefit_icon']} {d_item['benefit']}</div>
+<div style="font-size:0.78rem; color:#94A3B8; margin-bottom:6px;"><strong>Note:</strong> {d_item['dosage']}</div>
+<div style="margin-bottom:8px;">{food_chips}</div>
+<div style="font-size:0.82rem; color:#CBD5E1; line-height:1.5; margin-bottom:8px;">{d_item['clinical_mechanism']}</div>
+<div>{src_chips}</div>
 </div>"""
                     )
 
-                    with st.expander(f"🔽 Read Clinical Research & Dietary Sources • {d_item['nutrient']}", expanded=False):
-                        st.html(
-                            f"""<div style="background:rgba(0,0,0,0.25); border-left:3px solid #06B6D4; border-radius:6px; padding:12px; margin-bottom:6px;">
-<div style="font-size:0.88rem; color:#38BDF8; font-weight:700; margin-bottom:4px;">🔬 Scientific Trial Mechanism (TFOS DEWS II / AREDS 2):</div>
-<div style="font-size:0.84rem; color:#CBD5E1; line-height:1.55; margin-bottom:10px;">{d_item['clinical_mechanism']}</div>
-<div style="font-size:0.88rem; color:#34D399; font-weight:700; margin-bottom:4px;">🥗 High-Potency Food Sources &amp; Bioavailability:</div>
-<div style="font-size:0.84rem; color:#E2E8F0; margin-bottom:10px; line-height:1.5;">{d_item['food_sources']}</div>
-<div style="font-size:0.88rem; color:#FBBF24; font-weight:700; margin-bottom:4px;">🎯 Recommended Clinical Intake:</div>
-<div style="font-size:0.84rem; color:#FEF3C7; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.3); border-radius:6px; padding:8px 10px;">{d_item['dosage']}</div>
-</div>"""
-                        )
-
-        # Subjective-Objective Divergence Index (Silent Asthenopia Detector)
+        # Subjective-Objective Divergence Index
         st.markdown("---")
-        st.markdown("#### 🔬 Subjective-Objective Divergence Index (Silent Asthenopia Detector)")
-        st.caption("Cross-correlates your self-reported questionnaire symptoms against objective webcam blink kinematics to detect asymptomatic dry eye:")
+        st.markdown("#### 🔬 Survey vs. Webcam Blink Check")
+        st.caption("Compares your habit risk estimate against your webcam blink check when both are completed:")
 
         blink_rep = st.session_state.get("last_blink_report")
         blink_rate_val = blink_rep.get("blink_rate") if blink_rep else None
@@ -702,65 +909,14 @@ Percentile rankings calibrated against N=139 clinical research survey participan
             st.html(
                 f"""<div class="clinical-card" style="border-left: 4px solid {divergence['badge_color']} !important;">
 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:8px;">
-    <strong style="font-size:1.05rem; color:#F8FAFC;">Diagnostic Divergence Quadrant</strong>
+    <strong style="font-size:1.05rem; color:#F8FAFC;">Observed Comparison</strong>
     <span style="font-size:0.75rem; font-weight:800; color:{divergence['badge_color']}; text-transform:uppercase; background:rgba(0,0,0,0.3); padding:3px 10px; border-radius:4px; border:1px solid {divergence['badge_color']};">{divergence['quadrant']}</span>
 </div>
-<div style="font-size:0.88rem; color:#CBD5E1; line-height:1.55; margin-bottom:12px;">{divergence['interpretation']}</div>
-<div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:12px; background:rgba(0,0,0,0.25); padding:10px 14px; border-radius:8px; font-size:0.82rem;">
-    <div><span style="color:#94A3B8;">Self-Reported Fatigue:</span> <strong style="color:#F8FAFC;">{divergence['subjective_pct']:.0f}%</strong></div>
-    <div><span style="color:#94A3B8;">Objective Blink Inhibition:</span> <strong style="color:#F8FAFC;">{divergence['objective_pct']:.0f}%</strong></div>
-    <div><span style="color:#94A3B8;">Divergence Delta:</span> <strong style="color:{divergence['badge_color']};">{divergence['divergence_score']:+.1f}%</strong></div>
-</div>
+<div style="font-size:0.88rem; color:#CBD5E1; line-height:1.55;">{divergence['interpretation']}</div>
 </div>"""
             )
         else:
-            st.html(
-                """<div class="clinical-card" style="border-left: 4px solid #38BDF8 !important;">
-<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-    <strong style="color:#F8FAFC; font-size:1rem;">📡 Webcam Biometric Validation Pending</strong>
-    <span style="font-size:0.72rem; font-weight:700; color:#38BDF8; background:rgba(6,182,212,0.15); padding:2px 8px; border-radius:4px;">Action Required</span>
-</div>
-<div style="font-size:0.85rem; color:#94A3B8; line-height:1.5;">
-Complete the <strong>60-Second Live Blink Diagnostic</strong> in Tab 2 to unlock your Subjective-Objective Divergence Index and detect whether your cornea is experiencing silent, unperceived tear film evaporation.
-</div>
-</div>"""
-            )
-
-        # 5-Year Ocular Health Simulator (Digital Eye Twin)
-        st.markdown("---")
-        st.markdown("#### 🔮 5-Year Ocular Health Projection Simulator (Digital Eye Twin)")
-        st.caption("Interactive biophysical projection of how your Meibomian glands, Tear Break-Up Time (TBUT), and ciliary focus will age under your current habits:")
-
-        screen_hours_val = 8.5 if "More than 8" in habit_dict["screen_time_category"] else (7.0 if "6-8" in habit_dict["screen_time_category"] else 5.0)
-        breaks_val = 0 if habit_dict["breaks_per_hour_category"] == "0" else (1 if "1-2" in habit_dict["breaks_per_hour_category"] else 3)
-        sim_years = st.slider("Select Horizon for Habit Simulation", min_value=1, max_value=5, value=3, step=1, format="%d Years")
-        sim_result = simulate_5year_ocular_projection(screen_hours_val, breaks_val, sim_years)
-
-        s_col1, s_col2 = st.columns(2)
-        with s_col1:
-            st.html(
-                f"""<div class="clinical-card" style="border-left: 4px solid {sim_result['status_color']} !important; height:100%;">
-<div style="font-size:0.75rem; font-weight:800; color:{sim_result['status_color']}; text-transform:uppercase;">Unmitigated Habit Trajectory ({sim_years} Yrs)</div>
-<div style="font-size:1.1rem; font-weight:800; color:#F8FAFC; margin:4px 0;">{sim_result['gland_status']}</div>
-<div style="font-size:0.85rem; color:#CBD5E1; line-height:1.6; margin-top:8px;">
-<div>&bull; <strong style="color:#EF4444;">Meibomian Gland Atrophy:</strong> {sim_result['unmitigated_atrophy_pct']}% duct drop-out</div>
-<div>&bull; <strong style="color:#EF4444;">Tear Break-Up Time (TBUT):</strong> {sim_result['unmitigated_tbut_seconds']}s (Normal: &gt;10s)</div>
-<div>&bull; <strong style="color:#EF4444;">Ciliary Spasm Burden:</strong> {sim_result['ciliary_spasm_index']}/100</div>
-</div>
-</div>"""
-            )
-        with s_col2:
-            st.html(
-                f"""<div class="clinical-card" style="border-left: 4px solid #10B981 !important; height:100%;">
-<div style="font-size:0.75rem; font-weight:800; color:#10B981; text-transform:uppercase;">With AsthenoZero Ergonomic Care</div>
-<div style="font-size:1.1rem; font-weight:800; color:#F8FAFC; margin:4px 0;">Preserved Ocular Surface Homeostasis</div>
-<div style="font-size:0.85rem; color:#CBD5E1; line-height:1.6; margin-top:8px;">
-<div>&bull; <strong style="color:#34D399;">Meibomian Gland Atrophy:</strong> &lt; {sim_result['mitigated_atrophy_pct']}% (Negligible duct loss)</div>
-<div>&bull; <strong style="color:#34D399;">Tear Break-Up Time (TBUT):</strong> {sim_result['mitigated_tbut_seconds']}s (Full precorneal lipid stability)</div>
-<div>&bull; <strong style="color:#34D399;">Ciliary Spasm Burden:</strong> {sim_result['mitigated_ciliary_index']}/100 (Fluid optical accommodation)</div>
-</div>
-</div>"""
-            )
+            st.info(divergence["interpretation"])
 
 
 def _render_blink_status(monitor: BlinkMonitor) -> None:
@@ -772,49 +928,41 @@ def _render_blink_status(monitor: BlinkMonitor) -> None:
         if phase == "waiting_for_face":
             st.info("📡 Camera feed initialized. Center your face in good lighting to begin calibration.")
         elif phase == "calibrating":
-            st.info("🔬 Calibrating baseline ocular landmarks. Maintain a relaxed, natural forward gaze.")
+            st.info("🔬 Calibrating baseline eye landmarks. Maintain a relaxed, natural forward gaze.")
             st.progress(snapshot["progress"], text=f"Ocular Calibration: {snapshot['seconds_remaining']} sec remaining")
         elif phase == "reading":
-            st.info("📖 Standardized reading in progress. Read comfortably; blink naturally.")
+            st.info("📖 Standardized reading in progress. Read comfortably and blink naturally.")
             st.progress(snapshot["progress"], text=f"Diagnostic Test: {snapshot['seconds_remaining']} sec remaining")
             col_b1, col_b2, col_b3, col_b4 = st.columns(4)
             col_b1.metric("Blinks Detected", snapshot["blink_count"])
             col_b2.metric("Complete / Partial", f"{snapshot.get('complete_blinks', 0)} / {snapshot.get('incomplete_blinks', 0)}")
-            col_b3.metric("Screen Distance", f"{snapshot.get('distance_inches', 22.0)} in")
-            col_b4.metric("Ambient Lux", f"{snapshot.get('ambient_lux_proxy', 110):.0f} Lux")
+            col_b3.metric("Screen Distance Proxy", f"{snapshot.get('distance_inches', 22.0)} in")
+            col_b4.metric("Ambient Light Proxy", f"{snapshot.get('ambient_lux_proxy', 110):.0f}")
         elif phase == "complete":
-            st.success("✅ Standardized 60-second reading diagnostic complete.")
+            st.success("✅ Standardized 60-second reading check complete.")
             if snapshot["blink_rate"] is None:
                 st.warning(
                     "Insufficient tracking coverage to calculate a reliable blink frequency. "
-                    "Ensure adequate front lighting, remove thick frames if possible, and re-test."
+                    "Ensure adequate front lighting and re-test."
                 )
                 st.metric("Tracking Coverage", f"{snapshot['coverage_percent']:.0f}%")
             else:
                 m1, m2, m3, m4 = st.columns(4)
                 rate = snapshot["blink_rate"]
-                m1.metric("Blink Frequency", f"{rate:.1f} / min", delta="Resting: 15-20" if rate >= 15 else "Reduced", delta_color="normal" if rate >= 15 else "inverse")
-                m2.metric("Meibomian Efficiency", f"{snapshot.get('meibomian_pump_efficiency', 100.0):.0f}%", help="Percentage of complete blinks that pump tear lipid oils across cornea")
-                m3.metric("Screen Distance", f"{snapshot.get('distance_inches', 22.0)} in", delta=snapshot.get("posture_tier", "Optimal"), delta_color="normal" if snapshot.get("posture_tier") == "Optimal" else "inverse")
-                m4.metric("Ambient Lux & Contrast", f"{snapshot.get('ambient_lux_proxy', 110):.0f} Lux", delta=f"{snapshot.get('contrast_stress', 'Optimal')} Stress", delta_color="normal" if snapshot.get('contrast_stress') == 'Optimal' else "inverse")
+                m1.metric("Blink Frequency", f"{rate:.1f} / min", delta="Steady" if rate >= 14 else "Reduced", delta_color="normal" if rate >= 14 else "inverse")
+                m2.metric("Full-Blink Ratio", f"{snapshot.get('meibomian_pump_efficiency', 100.0):.0f}%")
+                m3.metric("Distance Proxy", f"{snapshot.get('distance_inches', 22.0)} in", delta=snapshot.get("posture_tier", "Optimal"), delta_color="normal" if snapshot.get("posture_tier") == "Optimal" else "inverse")
+                m4.metric("Ambient Contrast", f"{snapshot.get('ambient_lux_proxy', 110):.0f}", delta=f"{snapshot.get('contrast_stress', 'Optimal')}", delta_color="normal" if snapshot.get("contrast_stress") == "Optimal" else "inverse")
 
                 if rate < 8:
-                    clinical_badge = "<span class='status-pill-badge badge-high'>● Severe Blink Inhibition (&lt; 8/min)</span>"
-                    clinical_text = (
-                        "Blink rate dropped significantly during display interaction. This precipitates rapid "
-                        "tear film evaporation, corneal exposure, and acute dry eye discomfort."
-                    )
+                    clinical_badge = "<span class='status-pill-badge badge-high'>● Reduced Blink Frequency (&lt; 8/min)</span>"
+                    clinical_text = "Observed blink rate was low during reading. Remember to blink fully and take short visual breaks."
                 elif rate < 14:
-                    clinical_badge = "<span class='status-pill-badge badge-moderate'>● Moderate Screen Reduction (8-14/min)</span>"
-                    clinical_text = (
-                        "Typical screen-induced reduction in spontaneous blink rate. Conscious blinking breaks "
-                        "will maintain ocular surface hydration."
-                    )
+                    clinical_badge = "<span class='status-pill-badge badge-moderate'>● Moderate Blink Frequency (8-14/min)</span>"
+                    clinical_text = "Typical screen-reading blink pattern. Periodic full blinks and breaks support surface comfort."
                 else:
-                    clinical_badge = "<span class='status-pill-badge badge-low'>● Optimal Blink Rate (&ge; 14/min)</span>"
-                    clinical_text = (
-                        "Excellent blink preservation during reading. Tear film homeostasis is well maintained."
-                    )
+                    clinical_badge = "<span class='status-pill-badge badge-low'>● Steady Blink Frequency (&ge; 14/min)</span>"
+                    clinical_text = "Steady blink rate maintained during the reading check."
 
                 st.html(
                     f"""<div class="clinical-card" style="margin-top: 14px;">
@@ -823,32 +971,6 @@ def _render_blink_status(monitor: BlinkMonitor) -> None:
 </div>"""
                 )
 
-                # Diagnostic Biometric Cards
-                b_col1, b_col2, b_col3 = st.columns(3)
-                with b_col1:
-                    st.html(
-                        f"""<div class="clinical-card" style="border-left: 4px solid {'#10B981' if snapshot.get('meibomian_pump_efficiency', 100) >= 70 else '#F59E0B'} !important; height:100%;">
-<div style="font-size:0.75rem; font-weight:800; color:#38BDF8; text-transform:uppercase;">Meibomian Oil Pump</div>
-<div style="font-size:1.15rem; font-weight:800; color:#F8FAFC; margin:4px 0;">{snapshot.get('complete_blinks', 0)} Complete &bull; {snapshot.get('incomplete_blinks', 0)} Partial</div>
-<div style="font-size:0.82rem; color:#94A3B8; line-height:1.4;">Incomplete blinks leave the inferior cornea un-lubricated. Practice 4-phase squeeze drills to restore lipid flow.</div>
-</div>"""
-                    )
-                with b_col2:
-                    st.html(
-                        f"""<div class="clinical-card" style="border-left: 4px solid {'#10B981' if snapshot.get('posture_tier') == 'Optimal' else '#EF4444'} !important; height:100%;">
-<div style="font-size:0.75rem; font-weight:800; color:#38BDF8; text-transform:uppercase;">Ergonomic Distance & Neck</div>
-<div style="font-size:1.05rem; font-weight:800; color:#F8FAFC; margin:4px 0;">{snapshot.get('distance_inches', 22.0)} in ({snapshot.get('posture_tier', 'Optimal')})</div>
-<div style="font-size:0.82rem; color:#94A3B8; line-height:1.4;">{snapshot.get('posture_status', '')}</div>
-</div>"""
-                    )
-                with b_col3:
-                    st.html(
-                        f"""<div class="clinical-card" style="border-left: 4px solid {'#10B981' if snapshot.get('contrast_stress') == 'Optimal' else '#F59E0B'} !important; height:100%;">
-<div style="font-size:0.75rem; font-weight:800; color:#38BDF8; text-transform:uppercase;">Ambient Light & Contrast</div>
-<div style="font-size:1.05rem; font-weight:800; color:#F8FAFC; margin:4px 0;">~{snapshot.get('ambient_lux_proxy', 110):.0f} Lux &bull; {snapshot.get('contrast_stress', 'Optimal')} Stress</div>
-<div style="font-size:0.82rem; color:#94A3B8; line-height:1.4;">{snapshot.get('ambient_status', '')}</div>
-</div>"""
-                    )
                 if st.session_state.get("last_blink_report") != snapshot:
                     st.session_state["last_blink_report"] = snapshot
                     notify_activity_completed("diagnostic")
@@ -857,7 +979,7 @@ def _render_blink_status(monitor: BlinkMonitor) -> None:
             if snapshot["error"]:
                 st.caption(f"Telemetry warning: {snapshot['error']}")
         elif phase == "calibration_failed":
-            st.error("❌ Calibration failed. Unable to establish stable eye landmark contours. Please check lighting.")
+            st.error("❌ Calibration failed. Unable to establish stable eye landmarks. Please check front lighting.")
         elif phase == "camera_timeout":
             st.warning("⏱️ Face detection timeout. Face was not continuously visible. Reset and re-align.")
         elif phase == "idle":
@@ -871,8 +993,8 @@ def _render_blink_status(monitor: BlinkMonitor) -> None:
 def _render_paired_export(report: dict | None) -> None:
     with st.expander("🔬 Optional Anonymous Paired-Data Research Export"):
         st.write(
-            "Enables contributing anonymous paired habit, symptom, and blink diagnostic records for future "
-            "model development. Data remains purely in local session memory until exported by you. Restricted to adults aged 18+."
+            "Enables downloading an anonymous paired habit, symptom, and blink record locally. "
+            "Data remains in browser session memory until downloaded by you. Restricted to adults aged 18+."
         )
         if not report or report.get("phase") != "complete" or report.get("blink_rate") is None:
             st.info("Complete a valid blink test first to generate a research export record.")
@@ -880,13 +1002,13 @@ def _render_paired_export(report: dict | None) -> None:
 
         with st.form("paired_export_form"):
             adult = st.checkbox("I confirm I am 18 years of age or older.")
-            consent = st.checkbox("I freely agree to generate an anonymous project research export.")
+            consent = st.checkbox("I freely agree to generate an anonymous local research export.")
             age_band = st.selectbox("Age Bracket", ["18-24", "25-34", "35-45", "45+"])
             screen_time = st.selectbox("Daily Screen Time", SCREEN_TIME, key="pair_screen")
             sleep = st.selectbox("Nightly Sleep", SLEEP, key="pair_sleep")
             breaks = st.selectbox("Hourly Breaks", BREAKS, key="pair_breaks")
             device = st.selectbox("Primary Display", DEVICES, key="pair_device")
-            vision = st.selectbox("Corrective Lenses", VISION_CORRECTION, key="pair_vision")
+            vision = st.selectbox("Glasses / Vision Correction", VISION_CORRECTION, key="pair_vision")
             symptoms = {
                 column: st.selectbox(label, FREQUENCY_VALUES, key=f"pair_{column}")
                 for label, column in SYMPTOMS
@@ -934,33 +1056,32 @@ def _render_paired_export(report: dict | None) -> None:
 def _render_blink_test() -> None:
     st.markdown("### 👁️ Live Blink Diagnostic Suite")
     st.write(
-        "Quantitative ocular surface assessment measuring spontaneous blink frequency during a "
-        "standardized 60-second reading task. Evaluates blink inhibition induced by visual display engagement."
+        "Observational webcam check measuring blink frequency and full-blink ratio during a 60-second reading passage."
     )
 
-    with st.expander("🔬 Biophysical Rationale & Clinical Principles", expanded=False):
+    with st.expander("🔬 Background Rationale (Verified Sources)", expanded=False):
         st.markdown(
             """
-            - **Normal Physiology:** Resting human blink frequency typically ranges from **15 to 20 blinks per minute**.
-            - **Visual Display Syndrome:** During sustained reading on digital screens, cognitive focus suppresses spontaneous blinking by **50% to 70%** (often dropping to 4–7 blinks/min).
-            - **Incomplete Blinking:** Furthermore, up to 60% of blinks during screen engagement are partial, preventing complete apposition of the upper and lower eyelids and preventing full expression of the Meibomian lipid layer.
-            - **Ocular Surface Result:** This acceleration of tear film breakup (TBUT < 10s) causes direct corneal desiccation, irritation, and reflex hyperlacrimation (watery eyes).
+            - Concentrated digital screen use is associated with reduced spontaneous blink rate and incomplete blinking (Sheppard & Wolffsohn, 2018; TFOS DEWS II, 2017).
+            - Lighting, glasses reflections, and webcam angle affect landmark detection, so treat results as a personal reflection check rather than a medical test.
             """
         )
+        st.html(format_source_links_html(["sheppard_2018", "tfos_dews2_2017"], dark=True))
 
     st.html(
         """<div class="clinical-card" style="border-left: 4px solid #06B6D4 !important; padding: 14px 18px !important; margin: 14px 0 !important;">
 <div style="display:flex; gap:10px; align-items:center;">
 <span style="font-size:1.3rem;">🔒</span>
 <div style="font-size:0.86rem; color:#E2E8F0; line-height:1.5;">
-<strong>Privacy & Architecture Guarantee:</strong> Video frames are processed in-memory directly on your local device via Google MediaPipe. AsthenoZero never records, saves, or transmits camera frames.
+<strong>Privacy Guarantee:</strong> Video frames are processed in-memory via MediaPipe. AsthenoZero never records, saves, or stores camera frames.
 </div>
 </div>
 </div>"""
     )
 
     camera_consent = st.checkbox(
-        "I understand the local camera processing protocol and give consent to activate the camera widget."
+        "I understand the in-memory camera processing protocol and give consent to activate the camera widget.",
+        key="camera_consent_chk",
     )
     if not camera_consent:
         st.info("The camera stream remains inactive until explicit consent is given above.")
@@ -974,6 +1095,7 @@ def _render_blink_test() -> None:
     try:
         monitor.initialize()
         from streamlit_webrtc import RTCConfiguration, webrtc_streamer
+
         rtc_config = RTCConfiguration(
             {
                 "iceServers": [
@@ -1012,11 +1134,12 @@ def _render_blink_test() -> None:
                 type="primary",
                 disabled=not bool(context.state.playing),
                 use_container_width=True,
+                key="blink_start_btn",
             ):
                 monitor.start_test()
                 st.session_state["last_blink_report"] = None
         with b_reset:
-            if st.button("🔄 Reset Diagnostic", use_container_width=True):
+            if st.button("🔄 Reset Diagnostic", use_container_width=True, key="blink_reset_btn"):
                 monitor.reset()
                 st.session_state["last_blink_report"] = None
 
@@ -1025,18 +1148,18 @@ def _render_blink_test() -> None:
 
     with col_task:
         st.markdown("#### Standardized Reading Task")
-        st.caption("Read the clinical passage below at a comfortable, natural pace during the 60-second diagnostic window.")
+        st.caption("Read the passage below at a natural pace during the 60-second check.")
 
-        # Reading accessibility controls
         acc1, acc2 = st.columns(2)
         with acc1:
             font_choice = st.selectbox(
                 "Reading Typography Size",
                 ["Standard (15px)", "Large (18px)", "High Legibility (21px)"],
                 index=0,
+                key="reading_font_choice",
             )
         with acc2:
-            high_contrast = st.toggle("High Contrast Mode", value=False)
+            high_contrast = st.toggle("High Contrast Mode", value=False, key="reading_contrast_toggle")
 
         font_size = "15px" if "Standard" in font_choice else ("18px" if "Large" in font_choice else "21px")
         bg_color = "rgba(10, 15, 29, 0.95)" if high_contrast else "rgba(15, 23, 42, 0.85)"
@@ -1044,13 +1167,13 @@ def _render_blink_test() -> None:
 
         st.html(
             f"""<div class="reading-passage-luxury" style="background: {bg_color}; color: {text_color}; font-size: {font_size}; max-height: 400px; overflow-y: auto;">
-Digital display engagement fundamentally alters natural human oculomotor kinematics and tear film stability. When visually fixating on high-density alphanumeric characters, the intraocular ciliary muscle maintains uninterrupted tonic contraction to sustain positive dioptric accommodation. Simultaneously, cortical concentration suppresses the trigeminal blink reflex arc, causing spontaneous blink frequency to precipitously decline from a physiological baseline of 15–20 blinks per minute down to fewer than 5–7 blinks per minute.
+Digital screens play a central role in study, work, and daily communication. During concentrated reading on monitors or handheld devices, visual attention naturally shifts toward steady fixation on dense text and fine details, while voluntary posture and viewing distance often drift closer over time.
 <br><br>
-This acute blink inhibition destabilizes the trilaminar pre-corneal tear film. Without frequent, complete eyelid apposition, the superficial lipid monolayer—secreted by the tarsal Meibomian glands—rapidly ruptures. Exposed aqueous tear fluid evaporates into ambient air currents, precipitating localized corneal desiccation, micro-epithelial friction, photophobia, and the burning sensation characteristic of digital asthenopia.
+Research on computer vision syndrome indicates that sustained screen tasks are commonly associated with reduced spontaneous blink rate and more partial blinks, which can contribute to faster tear evaporation and tired or irritated eyes. Regular visual pauses — such as briefly shifting gaze toward a distant object — help break uninterrupted close-up focusing.
 <br><br>
-Furthermore, prolonged static gaze restricts physiological saccadic excursions and micro-fluctuations of accommodation, producing significant extraocular muscle fatigue across the recti and oblique muscle groups. Implementing periodic visual micro-breaks—such as directing gaze toward an optical infinity target situated at least twenty feet away for twenty seconds—permits complete mechanical relaxation of the ciliary ring and restores zonular tension equilibrium.
+Good lighting balance, minimal window glare, and comfortable text size make extended reading noticeably easier on the eyes. If persistent eye pain, redness, or blurry vision continues despite comfortable workstation setup and breaks, an exam by an optometrist or ophthalmologist is recommended.
 <br><br>
-By engaging with this standardized reading passage, your visual system is subjected to a calibrated cognitive and optical workload. This uniform visual stimulus ensures that the real-time computer vision landmarker can isolate involuntary blink suppression patterns from variable baseline tasks, delivering an objective, reproducible assessment of your real-time ocular ergonomics.
+Read this short passage at your normal everyday pace while facing your webcam naturally.
 </div>"""
         )
 
@@ -1082,13 +1205,11 @@ def _read_diary_upload(uploaded_file) -> list[dict]:
 def _render_habit_diary() -> None:
     st.markdown("### 📈 Longitudinal Habit Diary & Visual Wellness Analytics")
     st.write(
-        "Track your daily screen hours, restorative sleep, break adherence, and discomfort symptoms. "
-        "Discover personalized trends, correlations, and evaluate your composite visual wellness index."
+        "Track your daily screen hours, sleep, break adherence, and discomfort scores locally in this session."
     )
 
     kpis = calculate_diary_kpis(st.session_state["habit_entries"])
 
-    # Luxury Stats Tiles
     k1, k2, k3, k4, k5 = st.columns(5)
     with k1:
         st.html(
@@ -1111,7 +1232,7 @@ def _render_habit_diary() -> None:
             f"""<div class="metric-tile" style="border-top-color: #10B981;">
 <div class="metric-tile-label">Mean Sleep</div>
 <div class="metric-tile-value">{kpis['avg_sleep']:.1f}<span style="font-size:1rem; color:#94A3B8;">h/n</span></div>
-<div class="metric-tile-sub">Restorative sleep</div>
+<div class="metric-tile-sub">Nightly sleep</div>
 </div>"""
         )
     with k4:
@@ -1119,57 +1240,41 @@ def _render_habit_diary() -> None:
             f"""<div class="metric-tile" style="border-top-color: #F59E0B;">
 <div class="metric-tile-label">Breaks / Hour</div>
 <div class="metric-tile-value">{kpis['avg_breaks']:.1f}</div>
-<div class="metric-tile-sub">Ocular rests</div>
+<div class="metric-tile-sub">Visual pauses</div>
 </div>"""
         )
     with k5:
-        score_color = "#10B981" if kpis['health_score'] >= 80 else ("#F59E0B" if kpis['health_score'] >= 60 else "#EF4444")
+        score_color = "#10B981" if kpis["health_score"] >= 80 else ("#F59E0B" if kpis["health_score"] >= 60 else "#EF4444")
         st.html(
             f"""<div class="metric-tile" style="border-top-color: {score_color};">
 <div class="metric-tile-label">Wellness Index</div>
 <div class="metric-tile-value" style="color: {score_color};">{kpis['health_score']}<span style="font-size:1rem; color:#94A3B8;">/100</span></div>
-<div class="metric-tile-sub">Composite score</div>
+<div class="metric-tile-sub">Habit summary</div>
 </div>"""
         )
 
-    # AsthenoZero Daily Screen Exposure Budgeting
-    with st.expander("🎯 AsthenoZero Daily Screen Exposure Budget & Overuse Shield", expanded=False):
+    with st.expander("🎯 Daily Screen Exposure Budget", expanded=False):
         budget_col1, budget_col2 = st.columns([1, 1.2])
         with budget_col1:
             screen_budget = st.slider(
-                "Daily Safe Screen Limit Target (Hours)",
+                "Personal Daily Screen Target (Hours)",
                 min_value=3.0,
                 max_value=12.0,
                 value=7.0,
                 step=0.5,
-                help="Recommended safe threshold to avoid dry eye evaporative tear breakdown",
+                key="diary_screen_budget_slider",
             )
         with budget_col2:
             avg_screen = kpis["avg_screen"]
             usage_pct = min(100.0, (avg_screen / screen_budget) * 100) if screen_budget > 0 else 0
             if avg_screen > screen_budget:
-                st.html(
-                    f"""<div style="background:rgba(239,68,68,0.15); border:1px solid #EF4444; border-radius:10px; padding:12px 16px; margin-top:6px;">
-<div style="font-weight:800; color:#FCA5A5;">⚠️ Asthenopia Overuse Warning (+{avg_screen - screen_budget:.1f}h)</div>
-<div style="font-size:0.84rem; color:#E2E8F0; margin-top:4px;">
-Your current average screen exposure ({avg_screen:.1f}h) exceeds your daily budget. Tear film evaporation rate increases exponentially beyond 7h. Take a 20s optical break now!
-</div>
-</div>"""
-                )
+                st.warning(f"Mean logged screen time ({avg_screen:.1f}h) exceeds your {screen_budget:.1f}h personal target.")
             else:
-                st.html(
-                    f"""<div style="background:rgba(16,185,129,0.15); border:1px solid #10B981; border-radius:10px; padding:12px 16px; margin-top:6px;">
-<div style="font-weight:800; color:#6EE7B7;">✅ Within Safe Ocular Bounds ({usage_pct:.0f}% Consumed)</div>
-<div style="font-size:0.84rem; color:#E2E8F0; margin-top:4px;">
-Excellent ergonomic discipline. Mean daily exposure is {avg_screen:.1f}h of your {screen_budget:.1f}h safe threshold.
-</div>
-</div>"""
-                )
+                st.success(f"Mean logged screen time ({avg_screen:.1f}h) is within your {screen_budget:.1f}h personal target ({usage_pct:.0f}%).")
 
-    # Demo Telemetry Loader & Reset Controls
     d_btn1, d_btn2 = st.columns([1.2, 1])
     with d_btn1:
-        if st.button("✨ Load 14-Day Sample Clinical History", use_container_width=True, help="Populate 14 days of realistic telemetry to explore analytics and charts"):
+        if st.button("✨ Load 14-Day Sample History", use_container_width=True, key="diary_load_sample_btn"):
             today = date.today()
             sample_data = []
             for i in range(13, -1, -1):
@@ -1186,46 +1291,24 @@ Excellent ergonomic discipline. Mean daily exposure is {avg_screen:.1f}h of your
                     "symptom_score": symptom,
                 })
             st.session_state["habit_entries"] = sample_data
-            st.toast("Loaded 14-day sample clinical history!", icon="✨")
+            st.toast("Loaded 14-day sample history!", icon="✨")
             st.rerun()
     with d_btn2:
-        if st.button("🗑️ Reset Diary History", use_container_width=True):
+        if st.button("🗑️ Reset Diary History", use_container_width=True, key="diary_reset_btn"):
             st.session_state["habit_entries"] = []
             st.toast("Diary history cleared.", icon="🗑️")
             st.rerun()
 
     st.markdown("---")
-
     col_entry, col_charts = st.columns([1, 1.4], gap="large")
 
     with col_entry:
-        st.markdown("#### 📝 Log Daily Telemetry")
+        st.markdown("#### 📝 Log Daily Habits")
         with st.form("habit_diary_entry_form"):
             entry_date = st.date_input("Entry Date", value=date.today())
-            screen_hours = st.number_input(
-                "Daily Screen Time (hours)",
-                min_value=0.0,
-                max_value=24.0,
-                value=6.5,
-                step=0.5,
-                help="Total hours of digital display exposure today",
-            )
-            sleep_hours = st.number_input(
-                "Sleep Last Night (hours)",
-                min_value=0.0,
-                max_value=24.0,
-                value=7.0,
-                step=0.5,
-                help="Total hours of restorative sleep obtained",
-            )
-            breaks = st.number_input(
-                "Hourly Micro-Breaks Taken",
-                min_value=0,
-                max_value=20,
-                value=2,
-                step=1,
-                help="Average short breaks taken per continuous hour of screen use",
-            )
+            screen_hours = st.number_input("Daily Screen Time (hours)", min_value=0.0, max_value=24.0, value=6.5, step=0.5)
+            sleep_hours = st.number_input("Sleep Last Night (hours)", min_value=0.0, max_value=24.0, value=7.0, step=0.5)
+            breaks = st.number_input("Hourly Micro-Breaks Taken", min_value=0, max_value=20, value=2, step=1)
             track_symptoms = st.checkbox("Record Today's Symptom Score", value=True)
             symptom_score = st.slider(
                 "Symptom Discomfort Total (0-15)",
@@ -1233,7 +1316,6 @@ Excellent ergonomic discipline. Mean daily exposure is {avg_screen:.1f}h of your
                 max_value=15,
                 value=4,
                 disabled=not track_symptoms,
-                help="Sum of 5 symptom items (Eye strain, headache, blur, dryness, focusing difficulty, 0-3 each)",
             )
             submit_log = st.form_submit_button("💾 Save Daily Log", type="primary", use_container_width=True)
 
@@ -1249,10 +1331,9 @@ Excellent ergonomic discipline. Mean daily exposure is {avg_screen:.1f}h of your
             existing.append(new_entry)
             st.session_state["habit_entries"] = sorted(existing, key=lambda x: x["date"])
             notify_activity_completed("diary")
-            st.success(f"Log for {entry_date.isoformat()} successfully saved.")
+            st.success(f"Log for {entry_date.isoformat()} saved.")
             st.rerun()
 
-        # Diary CSV Import
         st.markdown("#### 📂 Import Historical Diary")
         with st.form("diary_import_form"):
             uploaded = st.file_uploader("Upload previously exported CSV", type=["csv"])
@@ -1264,7 +1345,7 @@ Excellent ergonomic discipline. Mean daily exposure is {avg_screen:.1f}h of your
                 by_date = {str(item["date"]): item for item in st.session_state["habit_entries"]}
                 by_date.update({str(item["date"]): item for item in imported})
                 st.session_state["habit_entries"] = sorted(by_date.values(), key=lambda x: x["date"])
-                st.success(f"Imported {len(imported)} historical diary entries.")
+                st.success(f"Imported {len(imported)} diary entries.")
                 st.rerun()
             except Exception as err:
                 st.error(f"Import validation error: {err}")
@@ -1272,7 +1353,6 @@ Excellent ergonomic discipline. Mean daily exposure is {avg_screen:.1f}h of your
     with col_charts:
         st.markdown("#### 📊 Analytical Visualizations")
         entries = st.session_state["habit_entries"]
-
         if entries:
             trend_chart = build_trend_chart(entries)
             if trend_chart:
@@ -1283,7 +1363,6 @@ Excellent ergonomic discipline. Mean daily exposure is {avg_screen:.1f}h of your
                 st.altair_chart(corr_chart, use_container_width=True)
 
             df_entries = pd.DataFrame(entries).sort_values("date")
-            st.markdown("##### Detailed Log Records")
             st.dataframe(df_entries, use_container_width=True, hide_index=True)
 
             st.download_button(
@@ -1294,9 +1373,7 @@ Excellent ergonomic discipline. Mean daily exposure is {avg_screen:.1f}h of your
                 use_container_width=True,
             )
         else:
-            st.info(
-                "No diary records entered yet. Log your daily telemetry on the left or upload a historical CSV."
-            )
+            st.info("No diary records entered yet. Log your daily habits on the left or upload a CSV.")
 
 
 def _start_timer(kind: str, minutes: int) -> None:
@@ -1312,56 +1389,27 @@ def _start_timer(kind: str, minutes: int) -> None:
 
 
 def _render_break_timer() -> None:
-    st.markdown("### ⏱️ 20-20-20 Smart Break Timer & Micro-Pause Suite")
-    st.write(
-        "Structured interval pacing designed to counteract continuous accommodative spasm of the ciliary muscle. "
-        "Includes ophthalmic audio chimes and guided micro-break ocular exercises."
-    )
+    st.markdown("### ⏱️ 20-20-20 Smart Break Timer")
+    st.write("Structured interval pacing with optional audio chimes to remind you to rest your eyes regularly.")
+    st.html(format_source_links_html(["aao_computers", "talens_2022"], dark=True))
 
     @st.fragment(run_every=1)
     def timer_panel() -> None:
-        p_col1, p_col2, p_col3, p_col4 = st.columns(4)
-        with p_col1:
-            st.html(
-                """<div class="clinical-card" style="text-align:center; padding: 14px !important;">
-<div style="font-weight:700; color:#38BDF8; font-size:0.95rem;">20-20-20 Rule</div>
-<div style="font-size:0.75rem; color:#94A3B8;">20m Work &bull; 20s Rest</div>
-</div>"""
-            )
-        with p_col2:
-            st.html(
-                """<div class="clinical-card" style="text-align:center; padding: 14px !important;">
-<div style="font-weight:700; color:#38BDF8; font-size:0.95rem;">Pomodoro Classic</div>
-<div style="font-size:0.75rem; color:#94A3B8;">25m Focus &bull; 5m Rest</div>
-</div>"""
-            )
-        with p_col3:
-            st.html(
-                """<div class="clinical-card" style="text-align:center; padding: 14px !important;">
-<div style="font-weight:700; color:#38BDF8; font-size:0.95rem;">Deep Focus</div>
-<div style="font-size:0.75rem; color:#94A3B8;">50m Focus &bull; 10m Rest</div>
-</div>"""
-            )
-        with p_col4:
-            st.html(
-                """<div class="clinical-card" style="text-align:center; padding: 14px !important;">
-<div style="font-weight:700; color:#38BDF8; font-size:0.95rem;">Custom Pacing</div>
-<div style="font-size:0.75rem; color:#94A3B8;">Configurable</div>
-</div>"""
-            )
-
         running = st.session_state["timer_running"]
 
-        # Adaptive Pacing Calculation
         adaptive_enabled = st.session_state.get("adaptive_pacing", False)
-        pred_dict = st.session_state.get("survey_prediction", {})
-        survey_score = pred_dict.get("predicted_score", 0.0) if isinstance(pred_dict, dict) else 0.0
-        if survey_score >= 60:
-            suggested_focus, suggested_rest, pacing_tier = 15, 5, "Intensive Corneal Recovery (High Fatigue)"
-        elif survey_score >= 35:
-            suggested_focus, suggested_rest, pacing_tier = 20, 3, "Standard 20-20-20 Micro-Pacing"
+        cached_assess = st.session_state.get("last_risk_assessment", {})
+        raw_score = (
+            float(cached_assess.get("predicted_score", 0.0))
+            if isinstance(cached_assess, dict)
+            else 0.0
+        )
+        if raw_score >= 10.0:
+            suggested_focus, suggested_rest, pacing_tier = 15, 5, "Shorter Focus Intervals (High Strain Band)"
+        elif raw_score >= 5.5:
+            suggested_focus, suggested_rest, pacing_tier = 20, 3, "Standard 20-Minute Focus Intervals"
         else:
-            suggested_focus, suggested_rest, pacing_tier = 25, 5, "Sustained Focus & Preventative Care"
+            suggested_focus, suggested_rest, pacing_tier = 25, 5, "Balanced Focus & Preventative Breaks"
 
         default_focus = suggested_focus if adaptive_enabled else 20
         default_rest = suggested_rest if adaptive_enabled else 5
@@ -1369,58 +1417,45 @@ def _render_break_timer() -> None:
         mode_col1, mode_col2 = st.columns(2)
         with mode_col1:
             adaptive_toggle = st.toggle(
-                "🧠 Smart Biometric Adaptive Pacing",
+                "🧠 Adaptive Pacing",
                 value=adaptive_enabled,
                 disabled=running,
-                help="Dynamically recalibrates focus & break durations based on your asthenopia fatigue profile and cumulative screen load.",
+                key="timer_adaptive_toggle",
             )
             st.session_state["adaptive_pacing"] = adaptive_toggle
         with mode_col2:
             strict_toggle = st.toggle(
-                "🔒 AsthenoZero Strict Interlock",
+                "🔒 Strict Break Interlock",
                 value=st.session_state.get("strict_interlock", False),
                 disabled=running,
-                help="Locks pause/reset during break sessions so you cannot cheat or skip ocular rest.",
+                key="timer_strict_toggle",
             )
             st.session_state["strict_interlock"] = strict_toggle
 
         if adaptive_toggle:
-            st.html(
-                f"""<div style="background:rgba(56,189,248,0.1); border:1px solid #38BDF8; border-radius:8px; padding:10px 14px; margin-bottom:12px;">
-<div style="font-weight:700; color:#38BDF8; font-size:0.88rem;">🧠 Smart Biometric Cadence: {pacing_tier}</div>
-<div style="font-size:0.8rem; color:#94A3B8;">Ocular algorithm tuned work cycle to <strong>{suggested_focus}m focus</strong> / <strong>{suggested_rest}m rest</strong> based on your fatigue telemetry.</div>
-</div>"""
-            )
+            st.info(f"Adaptive Cadence ({pacing_tier}): {suggested_focus}m focus / {suggested_rest}m break")
 
         c_int1, c_int2 = st.columns(2)
         with c_int1:
-            focus_minutes = st.number_input(
-                "Focus Work Duration (minutes)", min_value=1, max_value=120, value=default_focus, step=1, disabled=running
-            )
+            focus_minutes = st.number_input("Focus Work Duration (minutes)", min_value=1, max_value=120, value=default_focus, step=1, disabled=running)
         with c_int2:
-            rest_minutes = st.number_input(
-                "Micro-Break Rest Duration (minutes)", min_value=1, max_value=30, value=default_rest, step=1, disabled=running
-            )
+            rest_minutes = st.number_input("Break Rest Duration (minutes)", min_value=1, max_value=30, value=default_rest, step=1, disabled=running)
 
-        tone_col1, _ = st.columns([1, 1])
-        with tone_col1:
-            if st.button("🎧 Play 432Hz Calm Alpha Tone", use_container_width=True, help="Science-backed frequency for deep focus & ocular rest"):
-                trigger_audio_chime("alpha_focus")
-                st.toast("Playing 432Hz alpha harmonic tone...", icon="🎵")
+        if st.button("🎧 Play Calm Audio Tone", key="timer_alpha_btn"):
+            trigger_audio_chime("alpha_focus")
+            st.toast("Playing calm relaxation chime...", icon="🎵")
 
         if running:
             remaining = max(0, int(st.session_state["timer_deadline"] - time.monotonic()))
             duration = max(1, int(st.session_state["timer_duration"]))
             progress_val = max(0.0, min(1.0, 1 - remaining / duration))
-
-            mins = remaining // 60
-            secs = remaining % 60
+            mins, secs = divmod(remaining, 60)
 
             st.html(
                 f"""<div class="timer-radial-card pulse-glow">
 <div class="timer-mode-badge">{st.session_state['timer_kind']} INTERVAL IN PROGRESS</div>
 <div class="timer-big-digits">{mins:02d}:{secs:02d}</div>
-<div style="font-size: 0.88rem; color: #94A3B8; font-weight:500;">Maintain upright posture &bull; Relax ocular convergence</div>
+<div style="font-size: 0.88rem; color: #94A3B8; font-weight:500;">Look ~20 feet away during break pauses</div>
 </div>"""
             )
             st.progress(progress_val)
@@ -1435,47 +1470,38 @@ def _render_break_timer() -> None:
                 st.rerun()
 
             if st.session_state.get("strict_interlock", False) and st.session_state["timer_kind"] == "Break":
-                st.html(
-                    """<div style="background:rgba(239,68,68,0.15); border:1px solid #EF4444; border-radius:8px; padding:10px 14px; margin-top:8px; text-align:center;">
-<strong style="color:#FCA5A5;">🔒 AsthenoZero Strict Interlock Active:</strong> Look away at 20+ feet. Pausing is disabled until the break finishes.
-</div>"""
-                )
+                st.warning("🔒 Strict Break Interlock Active: Pause/Reset disabled until break finishes.")
             else:
                 btn_col1, btn_col2 = st.columns(2)
-                if btn_col1.button("⏸️ Pause Timer", use_container_width=True):
+                if btn_col1.button("⏸️ Pause Timer", use_container_width=True, key="timer_pause_btn"):
                     st.session_state["timer_paused_remaining"] = remaining
                     st.session_state["timer_running"] = False
                     st.session_state["timer_complete"] = False
                     st.rerun()
-                if btn_col2.button("⏹️ Reset Timer", use_container_width=True):
+                if btn_col2.button("⏹️ Reset Timer", use_container_width=True, key="timer_reset_btn"):
                     st.session_state["timer_running"] = False
                     st.session_state["timer_complete"] = False
                     st.session_state["timer_paused_remaining"] = 0
                     st.rerun()
-
         else:
             if st.session_state["timer_complete"]:
-                if st.session_state["timer_kind"] == "Focus":
-                    st.success("🎉 Focus interval complete! Take your planned micro-pause and rest your eyes.")
-                else:
-                    st.success("✨ Micro-break complete! Resume your tasks with refreshed vision.")
+                st.success("🎉 Interval complete! Rest your eyes and blink comfortably.")
 
             if st.session_state["timer_paused_remaining"] > 0:
                 rem = int(st.session_state["timer_paused_remaining"])
                 st.html(
                     f"""<div class="timer-radial-card" style="border-color: rgba(245, 158, 11, 0.5);">
 <div class="timer-mode-badge" style="background:rgba(245,158,11,0.2); border-color:#F59E0B; color:#FBBF24;">TIMER PAUSED</div>
-<div class="timer-big-digits" style="color: #FBBF24; text-shadow:0 0 25px rgba(245,158,11,0.5);">{rem // 60:02d}:{rem % 60:02d}</div>
+<div class="timer-big-digits" style="color: #FBBF24;">{rem // 60:02d}:{rem % 60:02d}</div>
 </div>"""
                 )
                 r_col1, r_col2 = st.columns(2)
-                if r_col1.button("▶️ Resume Timer", type="primary", use_container_width=True):
-                    now = time.monotonic()
-                    st.session_state["timer_deadline"] = now + rem
+                if r_col1.button("▶️ Resume Timer", type="primary", use_container_width=True, key="timer_resume_btn"):
+                    st.session_state["timer_deadline"] = time.monotonic() + rem
                     st.session_state["timer_running"] = True
                     st.session_state["timer_complete"] = False
                     st.rerun()
-                if r_col2.button("⏹️ Reset", use_container_width=True):
+                if r_col2.button("⏹️ Reset", use_container_width=True, key="timer_reset_paused_btn"):
                     st.session_state["timer_paused_remaining"] = 0
                     st.session_state["timer_complete"] = False
                     st.rerun()
@@ -1488,395 +1514,256 @@ def _render_break_timer() -> None:
 </div>"""
                 )
                 s_col1, s_col2 = st.columns(2)
-                if s_col1.button("🚀 Start Focus Work Session", type="primary", use_container_width=True):
+                if s_col1.button("🚀 Start Focus Work Session", type="primary", use_container_width=True, key="timer_start_focus"):
                     _start_timer("Focus", int(focus_minutes))
                     st.rerun()
-                if s_col2.button("☕ Start Micro-Break Interval", use_container_width=True):
+                if s_col2.button("☕ Start Micro-Break Interval", use_container_width=True, key="timer_start_break"):
                     _start_timer("Break", int(rest_minutes))
                     st.rerun()
 
     timer_panel()
 
-    # Guided Ocular Exercises
     st.markdown("---")
-    st.markdown("#### 🧘 Guided Ophthalmic Micro-Break Protocol")
-    st.caption("Perform these four targeted exercises during your break intervals to restore visual homeostasis:")
-
-    ex1, ex2, ex3, ex4 = st.columns(4)
-    with ex1:
-        st.html(
-            """<div class="clinical-card" style="height: 100%;">
-<div style="font-size: 1.8rem; margin-bottom: 8px;">🔭</div>
-<div style="font-weight: 700; font-size: 1rem; color: #38BDF8;">1. 20-Foot Gaze</div>
-<div style="font-size: 0.84rem; color: #94A3B8; margin-top: 6px; line-height: 1.6;">
-Look at an object at least 20 feet away. Completely disengages intraocular ciliary accommodation.
-</div>
-</div>"""
-        )
-    with ex2:
-        st.html(
-            """<div class="clinical-card" style="height: 100%;">
-<div style="font-size: 1.8rem; margin-bottom: 8px;">💧</div>
-<div style="font-weight: 700; font-size: 1rem; color: #38BDF8;">2. Conscious Blinks</div>
-<div style="font-size: 0.84rem; color: #94A3B8; margin-top: 6px; line-height: 1.6;">
-Close eyelids gently for 2 seconds, then open. Repeat 5 times to express lipid oils across the cornea.
-</div>
-</div>"""
-        )
-    with ex3:
-        st.html(
-            """<div class="clinical-card" style="height: 100%;">
-<div style="font-size: 1.8rem; margin-bottom: 8px;">🤲</div>
-<div style="font-weight: 700; font-size: 1rem; color: #38BDF8;">3. Warm Palming</div>
-<div style="font-size: 0.84rem; color: #94A3B8; margin-top: 6px; line-height: 1.6;">
-Rub hands together until warm, cup gently over closed eyes without pressure for 30s of thermal rest.
-</div>
-</div>"""
-        )
-    with ex4:
-        st.html(
-            """<div class="clinical-card" style="height: 100%;">
-<div style="font-size: 1.8rem; margin-bottom: 8px;">🔄</div>
-<div style="font-weight: 700; font-size: 1rem; color: #38BDF8;">4. Cervical Stretch</div>
-<div style="font-size: 0.84rem; color: #94A3B8; margin-top: 6px; line-height: 1.6;">
-Roll shoulders backwards and tilt head side-to-side to relieve suboccipital tension referring to eyes.
-</div>
-</div>"""
-        )
-
-    # Interactive Breathing & Visual Gaze Coach
-    with st.expander("🧘 Interactive 20-Second Guided Breathing & Gaze Synchronizer", expanded=True):
-        st.html(
-            """<div class="breathing-container">
-<div style="font-weight:700; font-size:1.1rem; color:#38BDF8; margin-bottom:4px;">Synchronized Ocular Relaxation Cycle</div>
-<div style="font-size:0.86rem; color:#94A3B8;">Follow the luminous breathing beacon with a soft, distant gaze (20+ feet away)</div>
-<div class="breathing-circle-outer">
-<div class="breathing-circle-inner"></div>
-</div>
-<div style="display:flex; justify-content:center; gap:20px; font-size:0.82rem; color:#CBD5E1; margin-top:8px; flex-wrap:wrap;">
-<span><strong style="color:#38BDF8;">Phase 1 (4s):</strong> Inhale & Gaze Distantly</span>
-<span>&bull;</span>
-<span><strong style="color:#34D399;">Phase 2 (4s):</strong> Hold & Soften Brow Muscles</span>
-<span>&bull;</span>
-<span><strong style="color:#06B6D4;">Phase 3 (4s):</strong> Exhale & Perform Slow Full Blink</span>
-</div>
-</div>"""
-        )
-        if st.button("✨ Complete 20-Second Guided Optical Reset", type="primary", use_container_width=True):
-            notify_activity_completed("timer")
-            st.rerun()
+    if st.button("✨ Complete 20-Second Guided Optical Reset", type="primary", use_container_width=True, key="timer_quick_reset_btn"):
+        notify_activity_completed("timer")
+        st.rerun()
 
 
 def _render_eye_exercises() -> None:
-    st.markdown("### 🧘 Ophthalmic Eye Relaxation Studio & Vision Gym")
-    st.write(
-        "Clinically structured ocular exercises designed to relieve sustained ciliary accommodative spasm, "
-        "decompress the 6 extraocular motor muscles, and restore Meibomian lipid tear film homeostasis."
-    )
-
-    # Top summary metrics
-    em1, em2, em3 = st.columns(3)
-    with em1:
-        st.html(
-            """<div class="metric-tile" style="border-top-color: #38BDF8;">
-<div class="metric-tile-label">Ocular Exercises</div>
-<div class="metric-tile-value">5 <span style="font-size:1rem; color:#94A3B8;">Protocols</span></div>
-<div class="metric-tile-sub">Clinical vision gym</div>
-</div>"""
-        )
-    with em2:
-        completed = st.session_state.get("exercises_completed_today", 0)
-        st.html(
-            f"""<div class="metric-tile" style="border-top-color: #10B981;">
-<div class="metric-tile-label">Completed Today</div>
-<div class="metric-tile-value">{completed} <span style="font-size:1rem; color:#94A3B8;">Drills</span></div>
-<div class="metric-tile-sub">Ocular relief logged</div>
-</div>"""
-        )
-    with em3:
-        st.html(
-            """<div class="metric-tile" style="border-top-color: #06B6D4;">
-<div class="metric-tile-label">Biophysical Target</div>
-<div class="metric-tile-value" style="font-size:1.4rem; padding-top:6px;">Ciliary & Tears</div>
-<div class="metric-tile-sub">Accommodative de-spasm</div>
-</div>"""
-        )
-
-    st.markdown("---")
-
-    # Interactive Guided Exercise Player
-    st.markdown("#### 🎯 Interactive Guided Exercise Player")
-    st.caption("Select an exercise below to launch the live interactive visual coach:")
+    st.markdown("### 🧘 Eye Relaxation Studio & Vision Gym")
+    st.write("Gentle break routines to step away from fixed close-up screen focus. Stop immediately if any movement feels uncomfortable.")
+    st.caption(f"⚕️ **{MEDICAL_DISCLAIMER}**")
 
     exercise_titles = [f"{ex['icon']} {ex['title']} ({ex['duration_seconds']}s)" for ex in EYE_EXERCISES]
     selected_idx = st.selectbox(
-        "Choose an Exercise Drill",
+        "Choose a Break Routine",
         range(len(EYE_EXERCISES)),
         format_func=lambda i: exercise_titles[i],
         index=0,
+        key="vision_gym_select",
     )
     current_ex = EYE_EXERCISES[selected_idx]
+    grade_meta = get_grade_meta(current_ex.get("grade", "Traditional only"))
 
     player_col1, player_col2 = st.columns([1.4, 1], gap="large")
-
     with player_col1:
-        # Dynamic visual animation depending on selected exercise
         if current_ex["id"] == "figure_eight":
             st.html(render_figure_eight_animation())
         elif current_ex["id"] == "blink_squeeze":
             st.html(render_blink_squeeze_animation())
         elif current_ex["id"] == "near_far":
-            st.html(
-                """<div style="background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 16px; padding: 24px; text-align: center; margin: 16px 0;">
-<div style="font-weight: 700; font-size: 1.1rem; color: #38BDF8; margin-bottom: 6px;">
-🎯 Dynamic Accommodative Switcher
-</div>
-<div style="font-size: 0.85rem; color: #94A3B8; margin-bottom: 20px;">
-Alternate your focal distance to train ciliary muscle elasticity.
-</div>
-<div style="display:flex; justify-content:center; align-items:center; gap:24px; flex-wrap:wrap;">
-<div style="padding:16px 20px; border-radius:12px; background:rgba(6, 182, 212, 0.15); border:1px solid #06B6D4; min-width:140px;">
-<div style="font-size:2rem;">👍</div>
-<div style="font-weight:700; color:#38BDF8; margin-top:4px;">NEAR FOCUS</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Thumb (10 in) for 5s</div>
-</div>
-<div style="font-size:1.8rem; color:#64748B;">⇄</div>
-<div style="padding:16px 20px; border-radius:12px; background:rgba(16, 185, 129, 0.15); border:1px solid #10B981; min-width:140px;">
-<div style="font-size:2rem;">🏔️</div>
-<div style="font-weight:700; color:#34D399; margin-top:4px;">DISTANT FOCUS</div>
-<div style="font-size:0.75rem; color:#CBD5E1;">Horizon (20+ ft) for 5s</div>
-</div>
-</div>
-<div style="font-size:0.8rem; color:#94A3B8; margin-top:16px;">
-Perform 10 smooth alternating transitions to restore flexible accommodation.
-</div>
-</div>"""
-            )
+            st.info("Shift focus smoothly between a nearby object and a distant view (~20+ feet away) while blinking freely.")
         elif current_ex["id"] == "palming":
-            st.html(
-                """<div style="background: rgba(10, 15, 29, 0.95); border: 1px solid rgba(245, 158, 11, 0.3); border-radius: 16px; padding: 28px; text-align: center; margin: 16px 0;">
-<div style="font-size: 2.2rem; margin-bottom: 8px;">🤲</div>
-<div style="font-weight: 700; font-size: 1.15rem; color: #FBBF24; margin-bottom: 6px;">
-Thermal Darkness & Photoreceptor Therapy
-</div>
-<div style="font-size: 0.88rem; color: #CBD5E1; max-width: 480px; margin: 0 auto; line-height: 1.6;">
-Rub hands together vigorously until warm. Cup palms gently over closed eyes without applying pressure to the globe.
-Immerse your eyes in soothing darkness to allow rhodopsin photopigments to replenish.
-</div>
-</div>"""
-            )
+            st.info("Warm clean hands and cup lightly over closed eyelids — never press on the eyeballs. (Traditional only)")
         elif current_ex["id"] == "orbital_compass":
-            st.html(
-                """<div style="background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 16px; padding: 24px; text-align: center; margin: 16px 0;">
-<div style="font-weight: 700; font-size: 1.1rem; color: #A78BFA; margin-bottom: 6px;">
-🧭 4-Cardinal Compass Gaze Stretch
-</div>
-<div style="font-size: 0.85rem; color: #94A3B8; margin-bottom: 16px;">
-Hold each extreme position for 3 seconds without moving your head.
-</div>
-<div style="display:grid; grid-template-columns: repeat(3, 1fr); max-width:240px; margin: 0 auto; gap: 8px; text-align:center;">
-<div></div>
-<div style="background:rgba(255,255,255,0.06); padding:8px; border-radius:8px; border:1px solid rgba(255,255,255,0.1); color:#38BDF8; font-weight:700;">⬆️ UP</div>
-<div></div>
-<div style="background:rgba(255,255,255,0.06); padding:8px; border-radius:8px; border:1px solid rgba(255,255,255,0.1); color:#38BDF8; font-weight:700;">⬅️ LEFT</div>
-<div style="background:rgba(139,92,246,0.2); padding:8px; border-radius:8px; border:1px solid #8B5CF6; color:#C4B5FD; font-weight:700;">● CENTER</div>
-<div style="background:rgba(255,255,255,0.06); padding:8px; border-radius:8px; border:1px solid rgba(255,255,255,0.1); color:#38BDF8; font-weight:700;">➡️ RIGHT</div>
-<div></div>
-<div style="background:rgba(255,255,255,0.06); padding:8px; border-radius:8px; border:1px solid rgba(255,255,255,0.1); color:#38BDF8; font-weight:700;">⬇️ DOWN</div>
-<div></div>
-</div>
-</div>"""
-            )
+            st.info("Look gently in comfortable directions away from your monitor, blinking naturally. (Traditional only)")
 
-        # Session Completion Button
-        if st.button(f"✅ Mark '{current_ex['title']}' Completed", type="primary", use_container_width=True):
+        if st.button(f"✅ Mark '{current_ex['title']}' Completed", type="primary", use_container_width=True, key="vision_gym_complete_btn"):
             st.session_state["exercises_completed_today"] = st.session_state.get("exercises_completed_today", 0) + 1
             notify_activity_completed("exercise")
             if st.session_state.get("audio_enabled", True):
                 trigger_audio_chime("focus_complete")
-            st.toast(f"Logged completion of {current_ex['title']}!", icon="🎉")
-            st.success("🎉 Ocular relaxation completed! Extraocular muscles refreshed and tear film stimulated.")
+            st.success("🎉 Break routine completed!")
 
     with player_col2:
         st.html(
-            f"""<div class="clinical-card" style="border-left: 4px solid #06B6D4 !important; height:100%;">
-<div style="font-size: 0.72rem; font-weight: 800; text-transform: uppercase; color: #06B6D4; letter-spacing: 0.08em;">
-{current_ex['category']} &bull; {current_ex['duration_seconds']}s
+            f"""<div class="clinical-card" style="border-left: 4px solid {grade_meta['color']} !important; height:100%;">
+<div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+<span style="font-size: 0.72rem; font-weight: 800; text-transform: uppercase; color: #06B6D4;">{current_ex['category']} &bull; {current_ex['duration_seconds']}s</span>
+<span style="font-size: 0.72rem; font-weight: 700; color: {grade_meta['color']}; background:{grade_meta['bg_dark']}; border:1px solid {grade_meta['color']}; padding:2px 7px; border-radius:4px;">{grade_meta['label']}</span>
 </div>
-<div style="font-weight: 800; font-size: 1.2rem; color: #F8FAFC; margin: 6px 0;">
-{current_ex['icon']} {current_ex['title']}
+<div style="font-weight: 800; font-size: 1.15rem; color: #F8FAFC; margin: 6px 0;">{current_ex['icon']} {current_ex['title']}</div>
+<div style="font-size: 0.86rem; color: #CBD5E1; line-height: 1.55; margin-bottom: 10px;">{current_ex['summary']}</div>
+<div style="background: rgba(6, 182, 212, 0.1); border: 1px solid rgba(6, 182, 212, 0.25); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 0.82rem; color: #38BDF8;">
+<strong>Evidence Note:</strong> {current_ex['clinical_benefit']}
 </div>
-<div style="font-size: 0.88rem; color: #CBD5E1; line-height: 1.6; margin-bottom: 12px;">
-{current_ex['summary']}
-</div>
-<div style="background: rgba(6, 182, 212, 0.1); border: 1px solid rgba(6, 182, 212, 0.25); border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 0.82rem; color: #38BDF8; line-height: 1.5;">
-<strong>Clinical Mechanism:</strong> {current_ex['clinical_benefit']}
-</div>
-<div style="font-size: 0.85rem; font-weight: 700; color: #F8FAFC; margin-bottom: 6px;">Protocol Steps:</div>
-<ol style="padding-left: 18px; margin: 0; font-size: 0.84rem; color: #CBD5E1; line-height: 1.7;">
+<ol style="padding-left: 18px; margin: 0; font-size: 0.84rem; color: #CBD5E1; line-height: 1.65;">
 {"".join(f"<li>{s}</li>" for s in current_ex['steps'])}
 </ol>
 </div>"""
         )
 
-    # Full Exercise Library Cards
-    st.markdown("---")
-    st.markdown("#### 📚 Complete Vision Gym Library")
-    st.caption("Overview of all 5 clinical ocular relaxation protocols:")
-
-    grid_cols = st.columns(len(EYE_EXERCISES))
-    for idx, ex in enumerate(EYE_EXERCISES):
-        with grid_cols[idx]:
-            st.html(
-                f"""<div class="clinical-card" style="height: 100%; display: flex; flex-direction: column; justify-content: space-between;">
-<div>
-<div style="font-size: 2rem; margin-bottom: 6px;">{ex['icon']}</div>
-<div style="font-weight: 700; font-size: 0.95rem; color: #F8FAFC; margin-bottom: 4px;">{ex['title']}</div>
-<div style="font-size: 0.72rem; color: #38BDF8; font-weight: 600; margin-bottom: 8px;">{ex['category']}</div>
-<div style="font-size: 0.8rem; color: #94A3B8; line-height: 1.5;">{ex['summary']}</div>
-</div>
-<div style="margin-top: 12px; font-size: 0.75rem; color: #64748B; font-weight: 600;">
-⏱️ {ex['duration_seconds']} Seconds
-</div>
-</div>"""
-            )
-
 
 def _render_care_guide() -> None:
-    st.markdown("### 💡 Evidence-Based Screen-Care Guide & Clinical Guidance")
-    st.write(
-        "Scientific ergonomic principles, display optimization standards, and clinical referral guidelines "
-        "synthesized from ophthalmic research bodies."
-    )
+    st.markdown("### 💡 Screen-Care Guide & Remedies")
+    st.warning(f"⚕️ **{MEDICAL_DISCLAIMER}** Every care tip and remedy below displays its evidence grade and source.")
 
-    # Interactive Workstation Ergonomic Self-Checklist
-    st.markdown("#### 📐 Interactive Workstation Ergonomic Readiness Audit")
-    st.caption("Verify your physical desk configuration to compute your personalized Ergonomic Compliance Score:")
+    # Ergonomic Readiness Self-Check
+    st.markdown("#### 📐 Workstation Ergonomic Self-Check")
     ec1, ec2 = st.columns(2)
     with ec1:
-        e1 = st.checkbox("Display positioned 20 to 28 inches (arm's length) away", value=True)
-        e2 = st.checkbox("Top third of monitor positioned at or 15-20° below eye level", value=True)
-        e3 = st.checkbox("Monitor perpendicular to windows to eliminate harsh glare and reflections", value=False)
+        e1 = st.checkbox("Display positioned roughly arm's length away", value=True, key="ergo_e1")
+        e2 = st.checkbox("Top of monitor positioned at or slightly below eye level", value=True, key="ergo_e2")
+        e3 = st.checkbox("Display angled to minimize window/overhead glare", value=False, key="ergo_e3")
     with ec2:
-        e4 = st.checkbox("Screen brightness calibrated to match ambient room illumination", value=True)
-        e5 = st.checkbox("Night light / warm color temperature filter active after sunset", value=True)
-        e6 = st.checkbox("Text and font size scaled up so you read effortlessly without leaning forward", value=True)
+        e4 = st.checkbox("Screen brightness matched comfortably to room lighting", value=True, key="ergo_e4")
+        e5 = st.checkbox("Direct fan / AC air drafts kept away from eyes", value=True, key="ergo_e5")
+        e6 = st.checkbox("Text size enlarged enough to read comfortably without leaning in", value=True, key="ergo_e6")
 
     passed = sum([e1, e2, e3, e4, e5, e6])
     score_pct = int((passed / 6) * 100)
     badge_color = "#10B981" if score_pct >= 80 else ("#F59E0B" if score_pct >= 60 else "#EF4444")
     st.html(
-        f"""<div class="clinical-card" style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; margin-bottom:18px; border-left: 4px solid {badge_color} !important;">
+        f"""<div class="clinical-card" style="display:flex; justify-content:space-between; align-items:center; margin:10px 0 18px 0; border-left: 4px solid {badge_color} !important;">
 <div>
-<div style="font-weight:700; font-size:1.05rem; color:#F8FAFC;">Workstation Ergonomic Readiness Score</div>
-<div style="font-size:0.84rem; color:#94A3B8;">{passed} of 6 clinical ergonomic standards verified</div>
+<div style="font-weight:700; font-size:1.05rem; color:#F8FAFC;">Workstation Comfort Check</div>
+<div style="font-size:0.84rem; color:#94A3B8;">{passed} of 6 practical checks selected (AAO / NHS guidance)</div>
 </div>
-<div style="font-family:'JetBrains Mono', monospace; font-size:1.8rem; font-weight:800; color:{badge_color};">
-{score_pct}%
-</div>
+<div style="font-family:'JetBrains Mono', monospace; font-size:1.8rem; font-weight:800; color:{badge_color};">{score_pct}%</div>
 </div>"""
     )
 
-    # Urgent Guidance Banner
-    st.html(
-        """<div class="urgent-banner-glow">
-<div style="font-weight: 800; font-size: 1.05rem; margin-bottom: 6px; color:#FCA5A5; display:flex; align-items:center; gap:8px;">
-<span>🚨</span> Critical Ophthalmic Warning: When to Seek Immediate Care
-</div>
-<div style="font-size: 0.88rem; line-height: 1.6; color:#FECACA;">
-Computer vision syndrome produces mild, reversible asthenopia. Seek <strong>immediate emergency medical attention</strong> if you experience:
-<ul style="margin: 8px 0 0 0; padding-left: 20px;">
-<li>Sudden loss, distortion, or persistent shadow across your vision</li>
-<li>Severe, acute eye pain or deep ocular ache</li>
-<li>Foreign body sensation or painful red eye while wearing contact lenses (risk of bacterial keratitis)</li>
-<li>Sudden onset of flashes of light or numerous new floaters</li>
-</ul>
-</div>
+    # Care tips with individual source links
+    tip_cols = st.columns(len(CARE_TIP_SECTIONS))
+    for idx, section in enumerate(CARE_TIP_SECTIONS):
+        with tip_cols[idx]:
+            st.markdown(f"#### {section['title']}")
+            for tip in section["tips"]:
+                meta = get_grade_meta(tip["grade"])
+                src_html = format_source_links_html(tip.get("source_ids", []), dark=True)
+                st.html(
+                    f"""<div class="clinical-card" style="border-left: 3px solid {meta['color']} !important; padding: 12px 14px !important; margin-bottom: 10px !important;">
+<div style="font-size:0.7rem; font-weight:800; color:{meta['color']}; text-transform:uppercase; margin-bottom:4px;">{meta['label']}</div>
+<div style="font-size:0.84rem; color:#E2E8F0; line-height:1.5; margin-bottom:6px;">{tip['text']}</div>
+<div>{src_html}</div>
 </div>"""
-    )
-
-    g_col1, g_col2 = st.columns(2, gap="large")
-
-    with g_col1:
-        for section_title, tips in CARE_SECTIONS[:2]:
-            st.markdown(f"#### 🖥️ {section_title}")
-            for tip in tips:
-                st.markdown(f"- {tip}")
-
-    with g_col2:
-        for section_title, tips in CARE_SECTIONS[2:]:
-            st.markdown(f"#### 🌿 {section_title}")
-            for tip in tips:
-                st.markdown(f"- {tip}")
-
-        st.markdown("#### 📖 Peer-Reviewed Sources & References")
-        for label, url in CARE_SOURCES:
-            st.markdown(f"- [{label}]({url})")
+                )
 
     st.markdown("---")
-    st.markdown("#### 📥 Official AsthenoZero User Guide & Manual")
-    if MANUAL_PATH.exists():
-        st.download_button(
-            "Download Comprehensive User Manual (PDF)",
-            data=MANUAL_PATH.read_bytes(),
-            file_name="eyeguard_user_manual.pdf",
-            mime="application/pdf",
-            type="primary",
-        )
-    else:
-        st.caption("PDF user guide is accessible in the project output directory.")
+
+    # Ayurvedic & Traditional Remedies Section (Change 2)
+    st.markdown(f"### {_get_lang_text('remedies_header')}")
+    st.info(f"⚕️ **{MEDICAL_DISCLAIMER}**")
+    _render_evidence_legend(dark=True)
+
+    rem_cols = st.columns(2, gap="medium")
+    for idx, rem in enumerate(AYURVEDIC_REMEDIES):
+        with rem_cols[idx % 2]:
+            meta = get_grade_meta(rem["grade"])
+            steps_html = "".join(f"<li>{s}</li>" for s in rem["steps"])
+            src_html = format_source_links_html(rem.get("source_ids", []), dark=True)
+            st.html(
+                f"""<div class="clinical-card" style="border-left: 4px solid {meta['color']} !important; margin-bottom: 14px !important;">
+<div style="display:flex; gap:14px; align-items:flex-start; flex-wrap:wrap;">
+    <div style="flex-shrink:0;">{rem['svg_illustration']}</div>
+    <div style="flex:1; min-width:210px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+            <strong style="color:#F8FAFC; font-size:1.0rem;">{rem['name']}</strong>
+            <span style="font-size:0.72rem; font-weight:800; color:{meta['color']}; background:{meta['bg_dark']}; border:1px solid {meta['color']}; padding:2px 8px; border-radius:4px;">{meta['label']}</span>
+        </div>
+        <div style="font-size:0.78rem; color:#94A3B8; margin-bottom:6px;"><strong>Tradition:</strong> {rem['tradition']}</div>
+    </div>
+</div>
+<div style="font-size:0.84rem; color:#E2E8F0; margin:8px 0 6px 0;"><strong>What it is:</strong> {rem['what_it_is']}</div>
+<div style="font-size:0.82rem; color:#CBD5E1; margin-bottom:8px;">
+    <strong>Step-by-step how to:</strong>
+    <ol style="margin:4px 0 0 18px; padding:0; line-height:1.5;">{steps_html}</ol>
+</div>
+<div style="font-size:0.8rem; color:#FECACA; background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.32); border-radius:6px; padding:8px 10px; margin-bottom:8px;">
+    <strong>Safety note:</strong> {rem['safety_note']}
+</div>
+<div style="font-size:0.8rem; color:#CBD5E1; margin-bottom:8px;">
+    <strong>Evidence note:</strong> {rem['evidence_note']}
+</div>
+<div>{src_html}</div>
+</div>"""
+            )
 
 
-def _render_results_and_limitations() -> None:
-    st.markdown("### 🔬 Model Insights, Methodology & Scientific Boundaries")
+def _render_find_a_doctor() -> None:
+    st.markdown(f"### {_get_lang_text('doctor_header')}")
+    st.warning(f"⚕️ **{MEDICAL_DISCLAIMER}**")
     st.write(
-        "Comprehensive documentation of the machine learning pipeline, grouped cross-validation results, "
-        "and vital scientific boundaries."
+        "Locate an eye-care professional near you in India. No health answers, survey inputs, or "
+        "personal details are attached to the link — only the selected city and speciality."
     )
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Study Cohort Size", "N = 139", help="Survey participants retained for exploratory modeling")
-    m2.metric("Cross-Validation Folds", "5-Fold Grouped", help="Grouped by identical feature-target tuples")
-    m3.metric("Selected Model", "L2 Ridge Regression", help="Lowest MAE and RMSE across evaluation candidates")
+    col_city, col_spec = st.columns([1.1, 1], gap="large")
+    with col_city:
+        selected_city = st.selectbox(
+            "Select City (India)",
+            options=INDIAN_CITIES,
+            index=0,
+            key="doctor_city_select",
+        )
+        custom_city = st.text_input(
+            "Or type another city name (overrides dropdown if filled)",
+            value="",
+            placeholder="e.g., Kochi, Surat, Nagpur",
+            key="doctor_custom_city",
+        )
 
-    st.markdown("#### 📊 Comparative Model Evaluation (Held-Out Folds)")
-    results_table = pd.DataFrame(
-        [
-            {"Model Architecture": "Mean Dummy Baseline", "MAE (Score Points)": "2.63 ± 0.27", "RMSE (Points)": "3.18 ± 0.31", "R² Score": "-0.03 ± 0.03"},
-            {"Model Architecture": "Ridge Regression (alpha=5.0)", "MAE (Score Points)": "2.40 ± 0.32", "RMSE (Points)": "2.88 ± 0.34", "R² Score": "0.15 ± 0.13"},
-            {"Model Architecture": "Random Forest Regressor", "MAE (Score Points)": "2.47 ± 0.33", "RMSE (Points)": "2.96 ± 0.31", "R² Score": "0.11 ± 0.12"},
-        ]
-    )
-    st.dataframe(results_table, use_container_width=True, hide_index=True)
+    with col_spec:
+        speciality_choice = st.radio(
+            "Speciality",
+            options=list(DOCTOR_SPECIALITIES.keys()),
+            index=0,
+            key="doctor_speciality_radio",
+        )
 
-    st.markdown("#### 🔎 Permutation Feature Importance Analysis")
-    st.markdown(
-        """
-        Permutation importance measures the increase in cross-validation MAE when a feature column is randomly shuffled.
-        A higher positive value indicates greater model reliance:
-        """
-    )
-    importance_data = pd.DataFrame(
-        [
-            {"Feature": "Sleep Category", "Mean MAE Increase": 0.086, "Positive Folds": "3 / 5"},
-            {"Feature": "Vision Correction Status", "Mean MAE Increase": 0.077, "Positive Folds": "4 / 5"},
-            {"Feature": "Daily Screen Time Category", "Mean MAE Increase": 0.041, "Positive Folds": "5 / 5"},
-            {"Feature": "Primary Display Device", "Mean MAE Increase": 0.032, "Positive Folds": "5 / 5"},
-            {"Feature": "Age Cohort", "Mean MAE Increase": 0.018, "Positive Folds": "3 / 5"},
-            {"Feature": "Breaks Per Hour Category", "Mean MAE Increase": 0.015, "Positive Folds": "3 / 5"},
-        ]
-    )
-    st.dataframe(importance_data, use_container_width=True, hide_index=True)
+    effective_city = custom_city.strip() if custom_city.strip() else selected_city
+    practo_url = build_practo_url(effective_city, speciality_choice)
+    maps_url = "https://www.google.com/maps/search/eye+doctor+near+me"
 
-    st.markdown("#### ⚠️ Essential Scientific Boundaries")
-    st.markdown(
-        """
-        - **Exploratory Outcome Metric:** The symptom score is an unvalidated sum of five survey questions (0 to 15), not a standardized clinical ophthalmic instrument such as the Ocular Surface Disease Index (OSDI).
-        - **Modest Effect Size:** The Ridge regression model improves held-out prediction by approximately 0.23 score points over a simple mean baseline on this small sample.
-        - **Camera Data Separation:** Camera blink diagnostics are evaluated independently and are not currently paired into the survey model weights.
-        - **Non-Causal Associations:** Correlation does not establish causation; self-reported sleep and screen times reflect associative behavioral patterns only.
-        """
+    st.caption(f"Target link (contains city & speciality only): `{practo_url}`")
+
+    btn_col1, btn_col2 = st.columns(2)
+    with btn_col1:
+        st.link_button(
+            "🔎 Open Practo in New Tab",
+            url=practo_url,
+            type="primary",
+            use_container_width=True,
+        )
+    with btn_col2:
+        st.link_button(
+            "🗺️ Backup: Google Maps 'eye doctor near me'",
+            url=maps_url,
+            use_container_width=True,
+        )
+
+    st.caption("Opens Practo (India only). AsthenoZero is not affiliated with Practo.")
+
+    st.markdown("---")
+    st.html(
+        f"""<div class="urgent-banner-glow">
+<div style="font-weight: 800; font-size: 1.05rem; margin-bottom: 6px; color:#FCA5A5;">
+🚨 See a doctor urgently if you experience:
+</div>
+<ul style="margin: 6px 0 0 18px; padding: 0; font-size: 0.9rem; line-height: 1.7; color:#FECACA;">
+{"".join(f"<li>{item}</li>" for item in URGENT_GUIDANCE)}
+</ul>
+</div>"""
     )
+
+
+def _render_references(model_status: dict) -> None:
+    st.markdown(f"### {_get_lang_text('refs_header')}")
+    st.write(
+        "Every health tip, nutrition note, and remedy on AsthenoZero maps strictly to the verified sources "
+        "below or is explicitly labeled Traditional only / General health."
+    )
+
+    _render_evidence_legend(dark=True)
+
+    for idx, src in enumerate(VERIFIED_SOURCE_LIST, start=1):
+        st.html(
+            f"""<div class="clinical-card" style="border-left: 4px solid #38BDF8 !important; margin-bottom: 10px !important;">
+<div style="font-weight:700; font-size:0.95rem; color:#F8FAFC; margin-bottom:4px;">{idx}. {src['citation']}</div>
+<div style="font-size:0.85rem; color:#CBD5E1; line-height:1.55; margin-bottom:6px;">
+    <strong style="color:#34D399;">What it found:</strong> {src['what_it_found']}
+</div>
+<div><a href="{src['url']}" target="_blank" rel="noopener noreferrer" style="color:#38BDF8; font-size:0.82rem; font-weight:600;">{src['url']} &nearr;</a></div>
+</div>"""
+        )
+
+    st.markdown("---")
+    st.markdown("#### 🤖 Model Transparency & Live Cohort Metadata")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Model Version", f"v{model_status['version']}")
+    m2.metric("Training Rows", f"N = {model_status['training_rows']}")
+    m3.metric("Last Retrain", model_status["last_retrain_date"])
+    m4.metric("Last Gate Result", model_status["gate_result"])
 
 
 def main() -> None:
@@ -1887,20 +1774,18 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
     _ensure_session_state()
+    _run_startup_retrain_once()
 
-    # Inject modern clinical theme CSS
+    model_status = get_model_status_summary()
+
     st.html(get_clinical_theme_css())
-
-    # Render persistent clinical sidebar
-    _render_sidebar()
-
-    # Render main hero header
-    _render_hero_banner()
-
-    # Render strict rehabilitation alert / streak warning if active
+    _render_sidebar(model_status)
+    _render_hero_banner(model_status)
     render_strict_rehab_alert()
 
-    # Clinical navigation tabs
+    if st.session_state.get("_startup_retrain_notice"):
+        st.info(st.session_state.pop("_startup_retrain_notice"))
+
     tabs = st.tabs(
         [
             "📊 Clinical Risk Assessment",
@@ -1908,12 +1793,14 @@ def main() -> None:
             "📈 Habit Diary & Analytics",
             "⏱️ 20-20-20 Smart Timer",
             "🧘 Eye Relaxation & Vision Gym",
-            "💡 Care Guide & Protocols",
+            "💡 Care Guide & Remedies",
+            "🩺 Find a Doctor",
+            "📚 References",
         ]
     )
 
     with tabs[0]:
-        _render_survey_estimate()
+        _render_survey_estimate(model_status)
     with tabs[1]:
         _render_blink_test()
     with tabs[2]:
@@ -1924,6 +1811,10 @@ def main() -> None:
         _render_eye_exercises()
     with tabs[5]:
         _render_care_guide()
+    with tabs[6]:
+        _render_find_a_doctor()
+    with tabs[7]:
+        _render_references(model_status)
 
 
 if __name__ == "__main__":

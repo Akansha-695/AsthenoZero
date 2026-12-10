@@ -1,4 +1,4 @@
-"""Clinical and analytical data processing and visualizations for EyeGuard AI."""
+"""Clinical and analytical data processing and visualizations for AsthenoZero."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import altair as alt
-import numpy as np
 import pandas as pd
 
 
@@ -36,7 +35,6 @@ def calculate_diary_kpis(entries: list[dict[str, Any]]) -> dict[str, Any]:
     valid_scores = df["symptom_score"].dropna()
     avg_symptoms = float(valid_scores.mean()) if not valid_scores.empty else None
 
-    # Trend direction over time if >= 3 entries with symptoms
     symptom_trend = "Stable"
     if len(valid_scores) >= 3:
         first_half = valid_scores.iloc[: len(valid_scores) // 2].mean()
@@ -49,7 +47,6 @@ def calculate_diary_kpis(entries: list[dict[str, Any]]) -> dict[str, Any]:
         else:
             symptom_trend = "Stable"
 
-    # Composite Visual Wellness Score (0-100)
     score = 100.0
     if avg_screen > 6:
         score -= min(30.0, (avg_screen - 6.0) * 6.0)
@@ -74,7 +71,7 @@ def calculate_diary_kpis(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def build_trend_chart(entries: list[dict[str, Any]]) -> alt.Chart | None:
-    """Build a luxury dark-theme Altair chart showing Screen Time vs. Sleep."""
+    """Build a dark-theme Altair chart showing Screen Time vs. Sleep."""
     if not entries:
         return None
 
@@ -216,16 +213,26 @@ def build_symptom_correlation_chart(entries: list[dict[str, Any]]) -> alt.Chart 
     return chart
 
 
-def get_cohort_comparison(screen_hours: float, sleep_hours: float) -> dict[str, str]:
-    """Compare user's current habits against the 139-participant research cohort."""
+def get_cohort_comparison(
+    screen_hours: float,
+    sleep_hours: float,
+    extra_rows: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    """Compare user's current habits against the live research survey cohort."""
     if not COHORT_DATA_PATH.exists():
         return {
             "screen_percentile": "Cohort data unavailable",
             "sleep_percentile": "Cohort data unavailable",
+            "cohort_size": 0,
         }
 
     try:
         cohort = pd.read_csv(COHORT_DATA_PATH)
+        if extra_rows is not None and not extra_rows.empty:
+            cols = ["screen_time_category", "sleep_category"]
+            if set(cols).issubset(set(extra_rows.columns)):
+                cohort = pd.concat([cohort[cols], extra_rows[cols]], ignore_index=True)
+
         screen_map = {
             "Less than 2 hours": 1.5,
             "2-4 hours": 3.0,
@@ -243,15 +250,17 @@ def get_cohort_comparison(screen_hours: float, sleep_hours: float) -> dict[str, 
         cohort_screen = cohort["screen_time_category"].map(screen_map).dropna()
         cohort_sleep = cohort["sleep_category"].map(sleep_map).dropna()
 
-        screen_pct = int((cohort_screen < screen_hours).mean() * 100)
-        sleep_pct = int((cohort_sleep < sleep_hours).mean() * 100)
+        screen_pct = int((cohort_screen < screen_hours).mean() * 100) if len(cohort_screen) else 0
+        sleep_pct = int((cohort_sleep < sleep_hours).mean() * 100) if len(cohort_sleep) else 0
 
         return {
             "screen_percentile": f"Higher than {screen_pct}% of surveyed cohort",
             "sleep_percentile": f"Higher than {sleep_pct}% of surveyed cohort",
+            "cohort_size": int(len(cohort)),
         }
     except Exception:
         return {
             "screen_percentile": "Baseline comparison unavailable",
             "sleep_percentile": "Baseline comparison unavailable",
+            "cohort_size": 0,
         }

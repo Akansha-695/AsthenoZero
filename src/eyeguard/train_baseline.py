@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
-import pandas as pd
 import joblib
+import pandas as pd
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyRegressor
@@ -46,13 +47,14 @@ def _group_identical_rows(features: pd.DataFrame, target: pd.Series) -> pd.Serie
     return pd.Series(codes, index=features.index)
 
 
-def _make_pipeline(estimator) -> Pipeline:
+def _make_pipeline(estimator, feature_columns: list[str] | None = None) -> Pipeline:
+    cols = feature_columns or FEATURES
     preprocessing = ColumnTransformer(
         transformers=[
             (
                 "categorical",
                 OneHotEncoder(handle_unknown="ignore"),
-                FEATURES,
+                cols,
             )
         ],
         remainder="drop",
@@ -71,22 +73,23 @@ def _negative_clipped_mae(estimator, X: pd.DataFrame, y: pd.Series) -> float:
     return -float(mean_absolute_error(y, predictions))
 
 
-def main() -> None:
-    if not INPUT_PATH.exists():
-        raise FileNotFoundError(
-            f"Prepared file not found: {INPUT_PATH}. Run prepare_data.py first."
-        )
-
-    data = pd.read_csv(INPUT_PATH)
-    required = set(FEATURES + [TARGET, "duplicate_candidate"])
+def evaluate_and_fit(
+    data: pd.DataFrame,
+    feature_columns: list[str] | None = None,
+    target_column: str = TARGET,
+    compute_importance: bool = True,
+) -> dict[str, Any]:
+    """Run 5-fold GroupKFold CV across baseline models and fit the final Ridge pipeline."""
+    cols = list(feature_columns or FEATURES)
+    required = set(cols + [target_column])
     missing = required - set(data.columns)
     if missing:
-        raise ValueError(f"Prepared file is missing columns: {sorted(missing)}")
-    if data[FEATURES + [TARGET]].isna().any().any():
+        raise ValueError(f"Prepared data is missing columns: {sorted(missing)}")
+    if data[cols + [target_column]].isna().any().any():
         raise ValueError("Model inputs or target contain blank values.")
 
-    features = data[FEATURES].astype("string")
-    target = pd.to_numeric(data[TARGET], errors="raise")
+    features = data[cols].astype("string")
+    target = pd.to_numeric(data[target_column], errors="raise")
     groups = _group_identical_rows(features, target)
     group_count = int(groups.nunique())
     if group_count < 5:
@@ -98,8 +101,8 @@ def main() -> None:
     duplicate_group_count = int(groups.value_counts().gt(1).sum())
     cv = GroupKFold(n_splits=5)
     models = {
-        "Mean baseline": _make_pipeline(DummyRegressor(strategy="mean")),
-        "Ridge regression": _make_pipeline(Ridge(alpha=5.0)),
+        "Mean baseline": _make_pipeline(DummyRegressor(strategy="mean"), cols),
+        "Ridge regression": _make_pipeline(Ridge(alpha=5.0), cols),
         "Random Forest": _make_pipeline(
             RandomForestRegressor(
                 n_estimators=300,
@@ -107,19 +110,12 @@ def main() -> None:
                 min_samples_leaf=5,
                 random_state=42,
                 n_jobs=1,
-            )
+            ),
+            cols,
         ),
     }
-    ridge_importance: dict[str, list[float]] = {feature: [] for feature in FEATURES}
+    ridge_importance: dict[str, list[float]] = {feature: [] for feature in cols}
     metrics_by_model: dict[str, dict[str, float]] = {}
-
-    print("Exploratory regression on the project-created symptom score")
-    print(f"Responses retained: {len(data)}")
-    print(f"Distinct feature-and-score groups: {group_count}")
-    print(f"Repeated groups kept together during cross-validation: {duplicate_group_count}")
-    print("Metrics use five folds. Lower MAE and RMSE indicate smaller prediction errors.")
-    print("R-squared can be negative when a model performs worse than the fold mean.")
-    print("\nModel                    MAE (mean ± SD)   RMSE (mean ± SD)   R² (mean ± SD)")
 
     for name, prototype in models.items():
         fold_results: list[tuple[float, float, float]] = []
@@ -141,7 +137,7 @@ def main() -> None:
             r2 = r2_score(y_test, predictions)
             fold_results.append((float(mae), float(rmse), float(r2)))
 
-            if name == "Ridge regression":
+            if compute_importance and name == "Ridge regression":
                 importance = permutation_importance(
                     model,
                     X_test,
@@ -151,7 +147,7 @@ def main() -> None:
                     random_state=42 + fold_number,
                     n_jobs=1,
                 )
-                for feature, value in zip(FEATURES, importance.importances_mean):
+                for feature, value in zip(cols, importance.importances_mean):
                     ridge_importance[feature].append(float(value))
 
         results = pd.DataFrame(fold_results, columns=["MAE", "RMSE", "R2"])
@@ -163,11 +159,53 @@ def main() -> None:
             "r2_mean": float(results["R2"].mean()),
             "r2_sd": float(results["R2"].std(ddof=0)),
         }
+
+    final_model = clone(models["Ridge regression"])
+    final_model.fit(features, target)
+
+    return {
+        "final_model": final_model,
+        "features": cols,
+        "target": target_column,
+        "metrics_by_model": metrics_by_model,
+        "ridge_importance": ridge_importance,
+        "group_count": group_count,
+        "duplicate_group_count": duplicate_group_count,
+        "n_rows": len(data),
+    }
+
+
+def main() -> None:
+    if not INPUT_PATH.exists():
+        raise FileNotFoundError(
+            f"Prepared file not found: {INPUT_PATH}. Run prepare_data.py first."
+        )
+
+    data = pd.read_csv(INPUT_PATH)
+    if "duplicate_candidate" not in data.columns:
+        raise ValueError("Prepared file is missing column: 'duplicate_candidate'")
+
+    eval_result = evaluate_and_fit(data, feature_columns=FEATURES, target_column=TARGET)
+    metrics_by_model = eval_result["metrics_by_model"]
+    ridge_importance = eval_result["ridge_importance"]
+
+    print("Exploratory regression on the project-created symptom score")
+    print(f"Responses retained: {eval_result['n_rows']}")
+    print(f"Distinct feature-and-score groups: {eval_result['group_count']}")
+    print(
+        "Repeated groups kept together during cross-validation: "
+        f"{eval_result['duplicate_group_count']}"
+    )
+    print("Metrics use five folds. Lower MAE and RMSE indicate smaller prediction errors.")
+    print("R-squared can be negative when a model performs worse than the fold mean.")
+    print("\nModel                    MAE (mean ± SD)   RMSE (mean ± SD)   R² (mean ± SD)")
+
+    for name, metrics in metrics_by_model.items():
         print(
             f"{name:<24} "
-            f"{results['MAE'].mean():5.2f} ± {results['MAE'].std(ddof=0):4.2f}       "
-            f"{results['RMSE'].mean():5.2f} ± {results['RMSE'].std(ddof=0):4.2f}       "
-            f"{results['R2'].mean():5.2f} ± {results['R2'].std(ddof=0):4.2f}"
+            f"{metrics['mae_mean']:5.2f} ± {metrics['mae_sd']:4.2f}       "
+            f"{metrics['rmse_mean']:5.2f} ± {metrics['rmse_sd']:4.2f}       "
+            f"{metrics['r2_mean']:5.2f} ± {metrics['r2_sd']:4.2f}"
         )
 
     print("\nRidge permutation importance on held-out folds")
@@ -197,15 +235,24 @@ def main() -> None:
         "they do not show cause and effect."
     )
 
-    final_model = clone(models["Ridge regression"])
-    final_model.fit(features, target)
     MODEL_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(
         {
-            "model": final_model,
+            "model": eval_result["final_model"],
             "features": FEATURES,
             "target": TARGET,
             "cv_metrics": metrics_by_model["Ridge regression"],
+            "baseline_metrics": metrics_by_model["Mean baseline"],
+            "rf_metrics": metrics_by_model["Random Forest"],
+            "version": 1,
+            "training_rows": int(eval_result["n_rows"]),
+            "new_rows_used": 0,
+            "last_retrain_date": "Initial baseline",
+            "gate_result": "Baseline",
+            "gate_reason": "Initial baseline trained on N=139 survey responses.",
+            "uses_nightlight_feature": False,
+            "learned_blue_light_option": False,
+            "ridge_importance": ridge_importance,
         },
         MODEL_OUTPUT,
     )
